@@ -70,6 +70,7 @@ export function App() {
   const [telemetryHistory, setTelemetryHistory] = useState<TelemetryHistoryPoint[]>([]);
   const [customRuntimes, setCustomRuntimes] = useState<CustomRuntimeConfig[]>([]);
   const [gatewayStats, setGatewayStats] = useState<GatewayStats | null>(null);
+  const [appVersion, setAppVersion] = useState("0.2.1");
   const [rules, setRules] = useState<RoutingRule[]>([]);
   const [tokens, setTokens] = useState<GatewayTokenPublic[]>([]);
   const [logs, setLogs] = useState<GatewayLogEntry[]>([]);
@@ -88,6 +89,7 @@ export function App() {
   const loadAll = useCallback(async (refreshHost = false) => {
     try {
       const [
+        healthInfo,
         s,
         profs,
         rts,
@@ -104,6 +106,7 @@ export function App() {
         gwCfg,
         gwStats,
       ] = await Promise.all([
+        api.getHealth().catch(() => null),
         api.getSettings(),
         api.listHardwareProfiles(),
         api.listRuntimes(),
@@ -121,6 +124,7 @@ export function App() {
         api.getGatewayStats(),
       ]);
       const activeHw = await api.getHardware(s.active_profile_id, refreshHost);
+      if (healthInfo?.version) setAppVersion(healthInfo.version);
       setSettings(s);
       setProfiles(profs);
       setHardware(activeHw);
@@ -255,7 +259,7 @@ export function App() {
               <div className="flex items-center gap-2">
                 <span className="font-semibold tracking-tight text-white">LocalFlow AI</span>
                 <span className="text-[11px] font-mono px-1.5 py-0.5 rounded bg-obsidian-800 border border-obsidian-700 text-emerald-300">
-                  v0.2
+                  v{appVersion}
                 </span>
               </div>
               <p className="text-[11px] text-slate-400 hidden sm:block">

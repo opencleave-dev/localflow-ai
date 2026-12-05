@@ -135,24 +135,55 @@ export function OverviewView({
               </span>
             </div>
             {telemetryHistory.length > 0 && (
-              <div className="pt-1">
-                <div className="flex justify-between text-[10px] font-mono text-slate-500 mb-0.5">
-                  <span>CPU% ({telemetry?.cpu_percent.value ?? 0}%)</span>
-                  <span>{telemetryHistory.length} samples</span>
+              <div className="pt-1 grid grid-cols-2 gap-2">
+                <div>
+                  <div className="flex justify-between text-[10px] font-mono text-slate-400 mb-0.5">
+                    <span>CPU% ({telemetry?.cpu_percent.value ?? 0}%)</span>
+                    <span>{telemetryHistory.length}s</span>
+                  </div>
+                  <svg
+                    viewBox="0 0 90 26"
+                    aria-label="CPU Telemetry Sparkline"
+                    className="w-full h-6 rounded bg-obsidian-950/70 border border-obsidian-800"
+                  >
+                    <polyline
+                      fill="none"
+                      stroke="#38BDF8"
+                      strokeWidth="1.6"
+                      points={buildSparklinePoints(
+                        telemetryHistory.map((p) => p.cpu_percent),
+                        90,
+                        26,
+                        100
+                      )}
+                    />
+                  </svg>
                 </div>
-                <svg viewBox="0 0 180 28" className="w-full h-7 rounded bg-obsidian-950/70 border border-obsidian-800">
-                  <polyline
-                    fill="none"
-                    stroke="#38BDF8"
-                    strokeWidth="1.75"
-                    points={buildSparklinePoints(
-                      telemetryHistory.map((p) => p.cpu_percent),
-                      180,
-                      28,
-                      100
-                    )}
-                  />
-                </svg>
+                <div>
+                  <div className="flex justify-between text-[10px] font-mono text-slate-400 mb-0.5">
+                    <span>RAM% ({ramPct}%)</span>
+                    <span>trend</span>
+                  </div>
+                  <svg
+                    viewBox="0 0 90 26"
+                    aria-label="RAM Telemetry Sparkline"
+                    className="w-full h-6 rounded bg-obsidian-950/70 border border-obsidian-800"
+                  >
+                    <polyline
+                      fill="none"
+                      stroke="#10B981"
+                      strokeWidth="1.6"
+                      points={buildSparklinePoints(
+                        telemetryHistory.map((p) =>
+                          p.ram_total_gb > 0 ? Math.min(100, (p.ram_used_gb / p.ram_total_gb) * 100) : 0
+                        ),
+                        90,
+                        26,
+                        100
+                      )}
+                    />
+                  </svg>
+                </div>
               </div>
             )}
           </div>

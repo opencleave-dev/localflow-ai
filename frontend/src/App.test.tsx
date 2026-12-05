@@ -77,6 +77,15 @@ describe("LocalFlow Cockpit UI", () => {
             status,
             headers: { "Content-Type": "application/json" },
           });
+        if (url === "/health") {
+          return json({
+            status: "ok",
+            service: "localflow-ai",
+            version: "0.2.1",
+            offline_mode: true,
+            bind_host: "127.0.0.1",
+          });
+        }
         if (url.includes("/api/v1/settings")) {
           return json({
             offline_mode: true,
@@ -266,9 +275,11 @@ describe("LocalFlow Cockpit UI", () => {
     await waitFor(() => {
       expect(screen.getByText("Local Operations Cockpit")).toBeInTheDocument();
     });
-    expect(screen.getByText("v0.2")).toBeInTheDocument();
+    expect(screen.getByText("v0.2.1")).toBeInTheDocument();
     expect(screen.getByText("OFFLINE MODE")).toBeInTheDocument();
     expect(screen.getByText("Unsupported on host")).toBeInTheDocument();
+    expect(screen.getByLabelText("CPU Telemetry Sparkline")).toBeInTheDocument();
+    expect(screen.getByLabelText("RAM Telemetry Sparkline")).toBeInTheDocument();
 
     const nav = screen.getByRole("navigation", { name: "Primary Navigation" });
     fireEvent.click(within(nav).getByRole("button", { name: /Fit Advisor/i }));
@@ -284,6 +295,7 @@ describe("LocalFlow Cockpit UI", () => {
       expect(screen.getByText("LICENSE GATE")).toBeInTheDocument();
     });
     expect(screen.getByText("Inspect Local .gguf File Header")).toBeInTheDocument();
+    expect(screen.getByText("LAN mode confines to models_dir")).toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: /Download Q4_K_M/i }));
     await waitFor(() => {
       expect(screen.getByText("License acceptance required.")).toBeInTheDocument();

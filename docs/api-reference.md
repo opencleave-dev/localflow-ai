@@ -31,7 +31,7 @@ Interactive OpenAPI docs: `http://127.0.0.1:8787/docs`
 | `GET` | `/api/v1/catalog` | Filter offline catalog (`q`, `task`, `modality`, `license_id`, `runtime_id`) |
 | `GET` | `/api/v1/catalog/{model_id}` | Full catalog entry, KV dimensions, license URL, and quantization variants |
 | `GET` | `/api/v1/catalog/live/huggingface` | Query Hugging Face Hub `/api/models` (returns `403` when `offline_mode=true`) |
-| `POST` | `/api/v1/catalog/inspect-gguf` | Inspect local `.gguf` binary header, tensor/KV counts, and SHA-256 (path-confined to `models_dir`) |
+| `POST` | `/api/v1/catalog/inspect-gguf` | Inspect local `.gguf` binary header, tensor/KV counts, and SHA-256 (fast-rejects invalid magic; LAN mode confines to `models_dir`) |
 | `GET` | `/api/v1/downloads` | List queued, active, completed, failed, and cancelled download jobs |
 | `POST` | `/api/v1/downloads` | Start download with explicit `destination_dir`, verified `quant`, and `accepted_license_id` (supports HTTP `206` Range resume) |
 | `POST` | `/api/v1/downloads/{job_id}/cancel` | Cancel active job and clean up temporary `.part` file |
@@ -73,8 +73,9 @@ Interactive OpenAPI docs: `http://127.0.0.1:8787/docs`
 
 ### Gateway Response Headers
 
-Every `/v1/chat/completions` response includes transparent routing headers:
+Every `/v1/chat/completions` response includes transparent routing and quota headers:
 - `X-LocalFlow-Rule`: Matched rule ID (`rule_...` or `explicit`)
-- `X-LocalFlow-Runtime`: Executed runtime (`ollama`, `llamacpp`, `lmstudio`, `vllm`, or `simulated`)
+- `X-LocalFlow-Runtime`: Executed runtime (`ollama`, `llamacpp`, `lmstudio`, `vllm`, `mlx`, custom, or `simulated`)
 - `X-LocalFlow-Mode`: `real` or `simulated`
 - `X-LocalFlow-Fallback`: `true` if primary runtime was offline and fallback resolved
+- `X-RateLimit-Limit` / `X-RateLimit-Remaining`: Active sliding-window RPM limit and remaining inference requests

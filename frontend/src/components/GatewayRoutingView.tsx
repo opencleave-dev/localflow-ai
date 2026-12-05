@@ -50,6 +50,7 @@ export function GatewayRoutingView({
   const [tokenLabel, setTokenLabel] = useState("local-sdk-client");
   const [tokenScope, setTokenScope] = useState<TokenScope>("inference");
   const [createdToken, setCreatedToken] = useState<string | null>(null);
+  const [createdScope, setCreatedScope] = useState<TokenScope>("inference");
 
   const [testPrompt, setTestPrompt] = useState("Write a Python binary_search function.");
   const [testToken, setTestToken] = useState("");
@@ -106,6 +107,7 @@ export function GatewayRoutingView({
     try {
       const created = await api.createToken(tokenLabel || "local-client", tokenScope);
       setCreatedToken(created.plaintext_token);
+      setCreatedScope(created.scope);
       onToast(`Created ${created.scope} bearer token — copy it now (shown only once).`);
       onRefresh();
     } catch (err) {
@@ -129,8 +131,13 @@ export function GatewayRoutingView({
             setTestReply(accumulated);
           }
         );
+        const quota =
+          result.headers["X-RateLimit-Remaining"] !== undefined &&
+          result.headers["X-RateLimit-Limit"] !== undefined
+            ? ` · Quota ${result.headers["X-RateLimit-Remaining"]}/${result.headers["X-RateLimit-Limit"]}`
+            : "";
         setStreamMeta(
-          `TTFT ${lastTtft}ms · Total ${result.totalMs}ms · Runtime=${result.headers["X-LocalFlow-Runtime"] ?? "?"} · Mode=${result.headers["X-LocalFlow-Mode"] ?? "?"}`
+          `TTFT ${lastTtft}ms · Total ${result.totalMs}ms · Runtime=${result.headers["X-LocalFlow-Runtime"] ?? "?"} · Mode=${result.headers["X-LocalFlow-Mode"] ?? "?"}${quota}`
         );
         onToast("Completed live SSE stream from /v1/chat/completions.");
       } else {
@@ -510,10 +517,34 @@ print(resp.choices[0].message.content)`;
           </div>
 
           {createdToken && (
-            <div className="rounded-lg border border-emerald-500/40 bg-emerald-500/10 p-3 text-xs font-mono text-emerald-200 break-all">
-              Save now (shown once): <strong>{createdToken}</strong>
+            <div className="rounded-lg border border-emerald-500/40 bg-emerald-500/10 p-3 text-xs font-mono text-emerald-200 flex flex-wrap items-center justify-between gap-2 break-all">
+              <span>
+                Save now (shown once): <strong>{createdToken}</strong>
+              </span>
+              <button
+                type="button"
+                onClick={() => {
+                  setTestToken(createdToken);
+                  if (createdScope === "admin") {
+                    api.setSessionToken(createdToken);
+                    onToast("Loaded admin token into Gateway Tester & admin session.");
+                  } else {
+                    api.setSessionToken("");
+                    onToast(`Loaded ${createdScope} token into Gateway Tester.`);
+                  }
+                }}
+                className="px-2 py-1 rounded bg-emerald-500/20 hover:bg-emerald-500/30 border border-emerald-500/40 text-[11px] text-emerald-200 shrink-0"
+              >
+                Use Token
+              </button>
             </div>
           )}
+
+          <p className="text-[11px] text-slate-400">
+            Scopes: <span className="font-mono text-slate-200">read</span> (/v1/models) ·{" "}
+            <span className="font-mono text-slate-200">inference</span> (+ chat/embeddings) ·{" "}
+            <span className="font-mono text-slate-200">admin</span> (+ settings, routes &amp; tokens).
+          </p>
 
           <div className="space-y-2">
             {tokens.map((t) => (
@@ -524,8 +555,16 @@ print(resp.choices[0].message.content)`;
                 </div>
                 <button
                   onClick={async () => {
-                    await api.revokeToken(t.token_id);
-                    onRefresh();
+                    try {
+                      await api.revokeToken(t.token_id);
+                      if (testToken.startsWith(t.prefix)) setTestToken("");
+                      if (createdToken?.startsWith(t.prefix)) setCreatedToken(null);
+                      if (api.getSessionToken().startsWith(t.prefix)) api.setSessionToken("");
+                      onToast(`Revoked token '${t.label}'.`);
+                      onRefresh();
+                    } catch (err) {
+                      onToast(err instanceof Error ? err.message : "Failed to revoke token", "error");
+                    }
                   }}
                   className="text-rose-300 hover:text-rose-200"
                 >

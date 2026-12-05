@@ -2,6 +2,17 @@
 
 All notable changes to LocalFlow AI are documented in this file.
 
+## [0.2.1] - 2026-12-05
+
+### Security & Reliability
+- **GGUF Inspector Fast-Fail & LAN Confinement (`localflow.gguf`, `localflow.api`)**: Validate 24-byte `GGUF` magic headers before full-file SHA-256 hashing (`skipped-invalid-gguf` on malformed headers), and confine HTTP GGUF path inspection to `models_dir` when bound outside localhost.
+- **Custom Runtime Offline SSRF Guard (`localflow.api`)**: Reject non-loopback custom runtime URLs with HTTP `403` whenever `offline_mode=true`.
+- **Control-Plane RBAC (`admin` Scope) & SPA Traversal Guard (`localflow.api`)**: Enforce `admin` scope on mutating control-plane endpoints (`PATCH /api/v1/settings`, tokens, routes, custom runtimes/suites) when token auth is active, and verify resolved static paths remain inside `frontend/dist`.
+- **Gateway Streaming Resilience & Rate-Limit Headers (`localflow.api`)**: Expose live `X-RateLimit-Limit`, `X-RateLimit-Remaining`, and dynamic `Retry-After` headers; log streamed completion tokens accurately and recover gracefully (`503` audit + SSE error chunk) if a backend adapter disconnects mid-stream.
+
+### UI & Ergonomics
+- **Live Version Badge, Dual Telemetry Sparklines & Session Token Ergonomics (`frontend/`)**: Sync header version dynamically from `/health`, display side-by-side `CPU%` and `RAM%` sparklines in Overview, add one-click SHA-256 copy in GGUF Inspector, and add scope documentation + one-click `Use Token` session binding in Gateway & Routing.
+
 ## [0.2.0] - 2026-12-05
 
 ### Added

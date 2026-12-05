@@ -27,13 +27,16 @@ import type {
   TokenScope,
 } from "./types";
 
+let sessionBearerToken = "";
+
 async function request<T>(url: string, init?: RequestInit): Promise<T> {
   const resp = await fetch(url, {
+    ...init,
     headers: {
       "Content-Type": "application/json",
+      ...(sessionBearerToken ? { Authorization: `Bearer ${sessionBearerToken}` } : {}),
       ...(init?.headers ?? {}),
     },
-    ...init,
   });
   if (!resp.ok) {
     let message = `HTTP ${resp.status}`;
@@ -54,6 +57,12 @@ async function request<T>(url: string, init?: RequestInit): Promise<T> {
 }
 
 export const api = {
+  setSessionToken: (token: string) => {
+    sessionBearerToken = token.trim();
+  },
+  getSessionToken: () => sessionBearerToken,
+  getHealth: () =>
+    request<{ status: string; version: string; offline_mode: boolean; bind_host: string }>("/health"),
   getSettings: () => request<AppSettings>("/api/v1/settings"),
   updateSettings: (body: Partial<{ offline_mode: boolean; allow_cloud_providers: boolean; active_profile_id: string }>) =>
     request<AppSettings>("/api/v1/settings", { method: "PATCH", body: JSON.stringify(body) }),
@@ -244,7 +253,14 @@ export const api = {
       throw new Error(msg);
     }
     const headers: Record<string, string> = {};
-    for (const h of ["X-LocalFlow-Rule", "X-LocalFlow-Runtime", "X-LocalFlow-Mode", "X-LocalFlow-Fallback"]) {
+    for (const h of [
+      "X-LocalFlow-Rule",
+      "X-LocalFlow-Runtime",
+      "X-LocalFlow-Mode",
+      "X-LocalFlow-Fallback",
+      "X-RateLimit-Limit",
+      "X-RateLimit-Remaining",
+    ]) {
       const val = resp.headers.get(h);
       if (val) headers[h] = val;
     }

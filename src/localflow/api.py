@@ -2,14 +2,17 @@
 
 from __future__ import annotations
 
+import ipaddress
 import json
+import math
 import time
 from collections import deque
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
+from urllib.parse import urlparse
 from uuid import uuid4
 
 import httpx
@@ -80,6 +83,17 @@ from localflow.schemas import (
 from localflow.storage import LocalFlowStore
 
 _BUILTIN_RUNTIME_IDS = {"ollama", "llamacpp", "lmstudio", "vllm", "mlx", "simulated"}
+_SCOPE_RANK: dict[str, int] = {"read": 1, "inference": 2, "admin": 3}
+
+
+def _is_loopback_host(hostname: str) -> bool:
+    cleaned = hostname.strip().lower()
+    if cleaned in {"localhost", "127.0.0.1", "::1"}:
+        return True
+    try:
+        return ipaddress.ip_address(cleaned).is_loopback
+    except ValueError:
+        return False
 
 
 class AppState:
@@ -138,18 +152,28 @@ class AppState:
         self.request_timestamps.append(now)
         self.inference_timestamps.append(now)
 
-    def enforce_rate_limit(self) -> None:
+    def enforce_rate_limit(self) -> dict[str, str]:
         rpm = self.settings.rate_limit_rpm
         if rpm <= 0:
-            return
+            return {}
         now = time.monotonic()
         recent_minute = [ts for ts in self.inference_timestamps if now - ts <= 60.0]
         if len(recent_minute) >= rpm:
+            retry_after = max(1, int(math.ceil(60.0 - (now - recent_minute[0]))))
             raise HTTPException(
                 status_code=status.HTTP_429_TOO_MANY_REQUESTS,
                 detail=f"Gateway rate limit exceeded ({rpm} requests/minute).",
-                headers={"Retry-After": "60"},
+                headers={
+                    "Retry-After": str(retry_after),
+                    "X-RateLimit-Limit": str(rpm),
+                    "X-RateLimit-Remaining": "0",
+                },
             )
+        remaining = max(0, rpm - len(recent_minute) - 1)
+        return {
+            "X-RateLimit-Limit": str(rpm),
+            "X-RateLimit-Remaining": str(remaining),
+        }
 
     def current_rps(self) -> float:
         now = time.monotonic()
@@ -201,7 +225,7 @@ def create_app(
     def _verify_token(
         authorization: str | None,
         app_state: AppState,
-        require_inference_scope: bool,
+        required_scope: Literal["read", "inference", "admin"],
     ) -> None:
         must_auth = (
             not app_state.settings.is_loopback and app_state.settings.lan_token_required
@@ -222,24 +246,33 @@ def create_app(
                 detail="Invalid or revoked gateway Bearer token.",
                 headers={"WWW-Authenticate": "Bearer"},
             )
-        if require_inference_scope and scope == "read":
+        if _SCOPE_RANK.get(scope, 0) < _SCOPE_RANK[required_scope]:
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
-                detail="Token scope 'read' cannot invoke inference endpoints.",
+                detail=f"Token scope '{scope}' cannot invoke '{required_scope}'-scoped endpoints.",
             )
 
     def verify_gateway_auth(
         authorization: str | None = Header(default=None),
         app_state: AppState = Depends(get_state),
     ) -> None:
-        _verify_token(authorization, app_state, require_inference_scope=False)
+        _verify_token(authorization, app_state, required_scope="read")
 
-    def verify_inference_auth(
+    def verify_admin_auth(
         authorization: str | None = Header(default=None),
         app_state: AppState = Depends(get_state),
     ) -> None:
-        _verify_token(authorization, app_state, require_inference_scope=True)
-        app_state.enforce_rate_limit()
+        _verify_token(authorization, app_state, required_scope="admin")
+
+    def verify_inference_auth(
+        response: Response,
+        authorization: str | None = Header(default=None),
+        app_state: AppState = Depends(get_state),
+    ) -> dict[str, str]:
+        _verify_token(authorization, app_state, required_scope="inference")
+        rl_headers = app_state.enforce_rate_limit()
+        response.headers.update(rl_headers)
+        return rl_headers
 
     @app.get("/health")
     def health(app_state: AppState = Depends(get_state)) -> dict[str, Any]:
@@ -265,7 +298,7 @@ def create_app(
             "port": app_state.settings.port,
         }
 
-    @app.patch("/api/v1/settings")
+    @app.patch("/api/v1/settings", dependencies=[Depends(verify_admin_auth)])
     def update_settings(
         body: SettingsUpdateRequest,
         app_state: AppState = Depends(get_state),
@@ -313,7 +346,12 @@ def create_app(
     def list_custom_runtimes(app_state: AppState = Depends(get_state)) -> list[CustomRuntimeConfig]:
         return app_state.store.list_custom_runtimes()
 
-    @app.post("/api/v1/runtimes/custom", response_model=CustomRuntimeConfig, status_code=201)
+    @app.post(
+        "/api/v1/runtimes/custom",
+        response_model=CustomRuntimeConfig,
+        status_code=201,
+        dependencies=[Depends(verify_admin_auth)],
+    )
     def register_custom_runtime(
         body: CustomRuntimeCreate,
         app_state: AppState = Depends(get_state),
@@ -323,10 +361,19 @@ def create_app(
                 status_code=400,
                 detail=f"Runtime ID '{body.runtime_id}' is reserved for a built-in adapter.",
             )
-        if not body.endpoint.startswith(("http://", "https://")):
+        parsed = urlparse(body.endpoint.strip())
+        if parsed.scheme not in {"http", "https"} or not parsed.hostname:
             raise HTTPException(
                 status_code=400,
-                detail="Custom runtime endpoint must start with http:// or https://.",
+                detail="Custom runtime endpoint must be a valid http:// or https:// URL.",
+            )
+        if app_state.settings.offline_mode and not _is_loopback_host(parsed.hostname):
+            raise HTTPException(
+                status_code=403,
+                detail=(
+                    "Offline mode blocks registering non-loopback custom runtime endpoints. "
+                    "Use localhost/127.0.0.1 or disable offline mode explicitly."
+                ),
             )
         saved = app_state.store.save_custom_runtime(body)
         app_state.registry.register(
@@ -339,7 +386,11 @@ def create_app(
         )
         return saved
 
-    @app.delete("/api/v1/runtimes/custom/{runtime_id}", status_code=204)
+    @app.delete(
+        "/api/v1/runtimes/custom/{runtime_id}",
+        status_code=204,
+        dependencies=[Depends(verify_admin_auth)],
+    )
     def remove_custom_runtime(
         runtime_id: str,
         app_state: AppState = Depends(get_state),
@@ -387,9 +438,13 @@ def create_app(
             ) from exc
 
     @app.post("/api/v1/catalog/inspect-gguf", response_model=GGUFInspectResponse)
-    def inspect_local_gguf(body: GGUFInspectRequest) -> GGUFInspectResponse:
+    def inspect_local_gguf(
+        body: GGUFInspectRequest,
+        app_state: AppState = Depends(get_state),
+    ) -> GGUFInspectResponse:
+        allowed_dir = None if app_state.settings.is_loopback else app_state.settings.models_dir
         try:
-            return inspect_gguf_file(body.file_path)
+            return inspect_gguf_file(body.file_path, allowed_dir=allowed_dir)
         except GGUFValidationError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
@@ -417,7 +472,12 @@ def create_app(
     def list_downloads(app_state: AppState = Depends(get_state)) -> list[DownloadJob]:
         return app_state.store.list_download_jobs()
 
-    @app.post("/api/v1/downloads", response_model=DownloadJob, status_code=201)
+    @app.post(
+        "/api/v1/downloads",
+        response_model=DownloadJob,
+        status_code=201,
+        dependencies=[Depends(verify_admin_auth)],
+    )
     async def create_download(
         body: DownloadRequest,
         app_state: AppState = Depends(get_state),
@@ -449,7 +509,12 @@ def create_app(
     def get_suites(app_state: AppState = Depends(get_state)) -> list[BenchmarkSuiteInfo]:
         return list_benchmark_suites(app_state.store.list_custom_suites())
 
-    @app.post("/api/v1/benchmarks/suites", response_model=BenchmarkSuiteInfo, status_code=201)
+    @app.post(
+        "/api/v1/benchmarks/suites",
+        response_model=BenchmarkSuiteInfo,
+        status_code=201,
+        dependencies=[Depends(verify_admin_auth)],
+    )
     def create_custom_suite(
         body: CustomBenchmarkSuiteCreate,
         app_state: AppState = Depends(get_state),
@@ -471,7 +536,11 @@ def create_app(
             evaluator_type=saved.evaluator_type,
         )
 
-    @app.delete("/api/v1/benchmarks/suites/{suite_id}", status_code=204)
+    @app.delete(
+        "/api/v1/benchmarks/suites/{suite_id}",
+        status_code=204,
+        dependencies=[Depends(verify_admin_auth)],
+    )
     def delete_custom_suite(
         suite_id: str,
         app_state: AppState = Depends(get_state),
@@ -550,7 +619,11 @@ def create_app(
             raise HTTPException(status_code=404, detail=f"Benchmark run '{run_id}' not found.")
         return run
 
-    @app.delete("/api/v1/benchmarks/{run_id}", status_code=204)
+    @app.delete(
+        "/api/v1/benchmarks/{run_id}",
+        status_code=204,
+        dependencies=[Depends(verify_admin_auth)],
+    )
     def delete_benchmark(
         run_id: str,
         app_state: AppState = Depends(get_state),
@@ -598,7 +671,12 @@ def create_app(
     def list_routes(app_state: AppState = Depends(get_state)) -> list[RoutingRule]:
         return app_state.store.list_routing_rules()
 
-    @app.post("/api/v1/routes", response_model=RoutingRule, status_code=201)
+    @app.post(
+        "/api/v1/routes",
+        response_model=RoutingRule,
+        status_code=201,
+        dependencies=[Depends(verify_admin_auth)],
+    )
     def create_route(
         body: RoutingRuleCreate,
         app_state: AppState = Depends(get_state),
@@ -610,7 +688,7 @@ def create_app(
             )
         return app_state.store.create_routing_rule(body)
 
-    @app.patch("/api/v1/routes/{rule_id}")
+    @app.patch("/api/v1/routes/{rule_id}", dependencies=[Depends(verify_admin_auth)])
     def toggle_route(
         rule_id: str,
         enabled: bool,
@@ -621,7 +699,7 @@ def create_app(
             raise HTTPException(status_code=404, detail=f"Routing rule '{rule_id}' not found.")
         return {"rule_id": rule_id, "enabled": enabled}
 
-    @app.delete("/api/v1/routes/{rule_id}", status_code=204)
+    @app.delete("/api/v1/routes/{rule_id}", status_code=204, dependencies=[Depends(verify_admin_auth)])
     def delete_route(rule_id: str, app_state: AppState = Depends(get_state)) -> Response:
         ok = app_state.store.delete_routing_rule(rule_id)
         if not ok:
@@ -655,7 +733,7 @@ def create_app(
             openai_base_url=f"http://{app_state.settings.host}:{app_state.settings.port}/v1",
         )
 
-    @app.post("/api/v1/gateway/auth-policy")
+    @app.post("/api/v1/gateway/auth-policy", dependencies=[Depends(verify_admin_auth)])
     def update_gateway_auth_policy(
         require_auth_on_localhost: bool,
         app_state: AppState = Depends(get_state),
@@ -673,14 +751,23 @@ def create_app(
     def list_tokens(app_state: AppState = Depends(get_state)) -> list[GatewayTokenPublic]:
         return app_state.store.list_gateway_tokens()
 
-    @app.post("/api/v1/gateway/tokens", response_model=GatewayTokenCreated, status_code=201)
+    @app.post(
+        "/api/v1/gateway/tokens",
+        response_model=GatewayTokenCreated,
+        status_code=201,
+        dependencies=[Depends(verify_admin_auth)],
+    )
     def create_token(
         body: GatewayTokenCreate,
         app_state: AppState = Depends(get_state),
     ) -> GatewayTokenCreated:
         return app_state.store.create_gateway_token(body.label, scope=body.scope)
 
-    @app.delete("/api/v1/gateway/tokens/{token_id}", status_code=204)
+    @app.delete(
+        "/api/v1/gateway/tokens/{token_id}",
+        status_code=204,
+        dependencies=[Depends(verify_admin_auth)],
+    )
     def revoke_token(token_id: str, app_state: AppState = Depends(get_state)) -> Response:
         ok = app_state.store.revoke_gateway_token(token_id)
         if not ok:
@@ -717,11 +804,12 @@ def create_app(
                 )
         return {"object": "list", "data": data}
 
-    @app.post("/v1/chat/completions", dependencies=[Depends(verify_inference_auth)])
+    @app.post("/v1/chat/completions")
     async def openai_chat_completions(
         request: Request,
         response: Response,
         app_state: AppState = Depends(get_state),
+        rl_headers: dict[str, str] = Depends(verify_inference_auth),
     ) -> Any:
         app_state.record_inference_hit()
         t0 = time.perf_counter()
@@ -828,8 +916,11 @@ def create_app(
         if stream:
             completion_id = f"chatcmpl-{uuid4().hex[:16]}"
             created_ts = int(datetime.now(UTC).timestamp())
+            headers.update(rl_headers)
 
             async def event_stream() -> AsyncIterator[str]:
+                chunk_count = 0
+                stream_usage: dict[str, Any] = {}
                 first_chunk = {
                     "id": completion_id,
                     "object": "chat.completion.chunk",
@@ -845,27 +936,51 @@ def create_app(
                     ],
                 }
                 yield f"data: {json.dumps(first_chunk)}\n\n"
-                async for part in adapter.stream_chat_completion(
-                    model=selected_model,
-                    messages=messages,
-                    max_tokens=max_tokens,
-                    temperature=temperature,
-                ):
-                    delta_chunk = {
-                        "id": completion_id,
-                        "object": "chat.completion.chunk",
-                        "created": created_ts,
-                        "model": selected_model,
-                        "choices": [
-                            {
-                                "index": 0,
-                                "delta": {"content": part.get("delta", "")},
-                                "logprobs": None,
-                                "finish_reason": None,
-                            }
-                        ],
-                    }
-                    yield f"data: {json.dumps(delta_chunk)}\n\n"
+                try:
+                    async for part in adapter.stream_chat_completion(
+                        model=selected_model,
+                        messages=messages,
+                        max_tokens=max_tokens,
+                        temperature=temperature,
+                    ):
+                        if part.get("usage"):
+                            stream_usage = part["usage"]
+                        if part.get("delta"):
+                            chunk_count += 1
+                        delta_chunk = {
+                            "id": completion_id,
+                            "object": "chat.completion.chunk",
+                            "created": created_ts,
+                            "model": selected_model,
+                            "choices": [
+                                {
+                                    "index": 0,
+                                    "delta": {"content": part.get("delta", "")},
+                                    "logprobs": None,
+                                    "finish_reason": None,
+                                }
+                            ],
+                        }
+                        yield f"data: {json.dumps(delta_chunk)}\n\n"
+                except RuntimeAdapterError as exc:
+                    err_chunk = {"error": {"message": str(exc), "type": "runtime_unavailable"}}
+                    yield f"data: {json.dumps(err_chunk)}\n\n"
+                    yield "data: [DONE]\n\n"
+                    app_state.store.record_gateway_log(
+                        GatewayLogEntry(
+                            log_id=f"gw_{uuid4().hex[:10]}",
+                            timestamp=datetime.now(UTC),
+                            endpoint="/v1/chat/completions",
+                            rule_id=explain.selected_rule_id,
+                            runtime_id=adapter.runtime_id,
+                            model_id=selected_model,
+                            run_mode=run_mode,  # type: ignore[arg-type]
+                            status_code=503,
+                            latency_ms=round((time.perf_counter() - t0) * 1000, 2),
+                        )
+                    )
+                    return
+
                 end_chunk = {
                     "id": completion_id,
                     "object": "chat.completion.chunk",
@@ -893,6 +1008,8 @@ def create_app(
                         run_mode=run_mode,  # type: ignore[arg-type]
                         status_code=200,
                         latency_ms=round((time.perf_counter() - t0) * 1000, 2),
+                        prompt_tokens=stream_usage.get("prompt_tokens"),
+                        completion_tokens=stream_usage.get("completion_tokens") or max(1, chunk_count),
                     )
                 )
 
@@ -995,6 +1112,7 @@ def create_app(
                 ),
                 rules=app_state.store.list_routing_rules(),
                 runtimes=runtimes,
+                allow_cloud_providers=app_state.settings.allow_cloud_providers,
             )
             if explain.selected_runtime and explain.selected_model:
                 runtime_id = explain.selected_runtime
@@ -1020,9 +1138,11 @@ def create_app(
         @app.get("/", include_in_schema=False)
         @app.get("/{full_path:path}", include_in_schema=False)
         def serve_spa(full_path: str = "") -> FileResponse:
-            candidate = resolved_static / full_path
-            if full_path and candidate.exists() and candidate.is_file():
-                return FileResponse(candidate)
-            return FileResponse(resolved_static / "index.html")
+            static_root = resolved_static.resolve()
+            if full_path:
+                candidate = (static_root / full_path).resolve()
+                if candidate.is_relative_to(static_root) and candidate.exists() and candidate.is_file():
+                    return FileResponse(candidate)
+            return FileResponse(static_root / "index.html")
 
     return app

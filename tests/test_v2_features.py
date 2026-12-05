@@ -163,12 +163,19 @@ def test_gguf_binary_header_inspector(tmp_path: Path) -> None:
 
     bad_file = tmp_path / "corrupt.gguf"
     bad_file.write_bytes(b"NOTG" + b"\x00" * 32)
-    assert inspect_gguf_file(str(bad_file)).valid_gguf is False
+    bad_info = inspect_gguf_file(str(bad_file))
+    assert bad_info.valid_gguf is False
+    assert bad_info.sha256 == "skipped-invalid-gguf"
 
     with pytest.raises(GGUFValidationError, match="traversal"):
         inspect_gguf_file(str(tmp_path / ".." / "escape.gguf"))
 
-    cfg = Settings(data_dir=tmp_path / "data", models_dir=tmp_path / "models")
+    models_dir = tmp_path / "models"
+    models_dir.mkdir(parents=True)
+    with pytest.raises(GGUFValidationError, match="escapes"):
+        inspect_gguf_file(str(valid_file), allowed_dir=models_dir)
+
+    cfg = Settings(data_dir=tmp_path / "data", models_dir=models_dir)
     with TestClient(create_app(cfg)) as client:
         resp = client.post("/api/v1/catalog/inspect-gguf", json={"file_path": str(valid_file)})
         assert resp.status_code == 200
@@ -308,10 +315,85 @@ def test_custom_benchmark_suites_and_gateway_controls(tmp_path: Path) -> None:
             json={"model": "auto", "messages": [{"role": "user", "content": "hi"}]},
         )
         assert limited.status_code == 429
-        assert limited.headers.get("Retry-After") == "60"
+        retry_after = int(limited.headers.get("Retry-After", "0"))
+        assert 1 <= retry_after <= 60
+        assert limited.headers.get("X-RateLimit-Remaining") == "0"
 
         stats = client.get("/api/v1/gateway/stats").json()
         assert stats["total_requests"] >= 3
         assert stats["simulated_requests"] >= 3
         assert stats["rate_limit_rpm"] == 3
         assert stats["p50_latency_ms"] >= 0.0
+
+
+def test_v21_security_rbac_ssrf_and_rate_headers(tmp_path: Path) -> None:
+    cfg = Settings(
+        data_dir=tmp_path / "data",
+        models_dir=tmp_path / "models",
+        offline_mode=True,
+        rate_limit_rpm=5,
+    )
+    with TestClient(create_app(cfg)) as client:
+        # Offline mode blocks non-loopback custom runtime URLs (SSRF/egress guard)
+        blocked_rt = client.post(
+            "/api/v1/runtimes/custom",
+            json={
+                "runtime_id": "remote-vllm",
+                "display_name": "Remote",
+                "endpoint": "https://api.example.com:8000",
+            },
+        )
+        assert blocked_rt.status_code == 403
+
+        # Mint admin & inference tokens, then enforce localhost auth
+        adm_tok = client.post("/api/v1/gateway/tokens", json={"label": "adm", "scope": "admin"}).json()[
+            "plaintext_token"
+        ]
+        inf_tok = client.post("/api/v1/gateway/tokens", json={"label": "inf", "scope": "inference"}).json()[
+            "plaintext_token"
+        ]
+        client.post(
+            "/api/v1/gateway/auth-policy?require_auth_on_localhost=true",
+            headers={"Authorization": f"Bearer {adm_tok}"},
+        )
+
+        # Inference token lacks admin permission on control plane
+        assert (
+            client.patch(
+                "/api/v1/settings",
+                json={"offline_mode": False},
+                headers={"Authorization": f"Bearer {inf_tok}"},
+            ).status_code
+            == 403
+        )
+        # Admin token unlocks settings change and now external endpoint is allowed
+        assert (
+            client.patch(
+                "/api/v1/settings",
+                json={"offline_mode": False},
+                headers={"Authorization": f"Bearer {adm_tok}"},
+            ).status_code
+            == 200
+        )
+        assert (
+            client.post(
+                "/api/v1/runtimes/custom",
+                json={
+                    "runtime_id": "lan-vllm",
+                    "display_name": "LAN vLLM",
+                    "endpoint": "http://192.168.1.50:8000",
+                },
+                headers={"Authorization": f"Bearer {adm_tok}"},
+            ).status_code
+            == 201
+        )
+
+        # Rate-limit quota headers returned on /v1/chat/completions
+        res = client.post(
+            "/v1/chat/completions",
+            headers={"Authorization": f"Bearer {inf_tok}"},
+            json={"model": "auto", "messages": [{"role": "user", "content": "hi"}]},
+        )
+        assert res.status_code == 200
+        assert res.headers.get("X-RateLimit-Limit") == "5"
+        assert res.headers.get("X-RateLimit-Remaining") == "4"

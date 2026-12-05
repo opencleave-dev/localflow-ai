@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { CheckCircle2, Download, FileCode2, Globe, Lock, Search, ShieldAlert, XCircle } from "lucide-react";
+import { CheckCircle2, Copy, Download, FileCode2, Globe, Lock, Search, ShieldAlert, XCircle } from "lucide-react";
 import { api } from "../api";
 import type { DownloadJob, GGUFInspectResponse, ModelCatalogEntry } from "../types";
 
@@ -362,10 +362,13 @@ export function CatalogDownloadsView({
 
           {/* Local GGUF Binary Inspector */}
           <div className="rounded-xl border border-obsidian-700 bg-obsidian-900/90 p-4 space-y-3">
-            <h3 className="text-sm font-semibold text-white flex items-center gap-2">
-              <FileCode2 className="w-4 h-4 text-sky-400" />
-              Inspect Local .gguf File Header
-            </h3>
+            <div className="flex items-center justify-between gap-2">
+              <h3 className="text-sm font-semibold text-white flex items-center gap-2">
+                <FileCode2 className="w-4 h-4 text-sky-400" />
+                Inspect Local .gguf File Header
+              </h3>
+              <span className="text-[10px] font-mono text-slate-500">LAN mode confines to models_dir</span>
+            </div>
             <div className="flex gap-2">
               <input
                 type="text"
@@ -383,11 +386,25 @@ export function CatalogDownloadsView({
               </button>
             </div>
             {ggufInfo && (
-              <div className="rounded-lg border border-obsidian-700 bg-obsidian-950 p-3 text-[11px] font-mono space-y-1">
-                <div className={ggufInfo.valid_gguf ? "text-emerald-300" : "text-rose-300"}>
-                  {ggufInfo.valid_gguf
-                    ? `VALID GGUF v${ggufInfo.version} (${ggufInfo.tensor_count} tensors, ${ggufInfo.metadata_kv_count} KV pairs)`
-                    : `INVALID MAGIC '${ggufInfo.magic}'`}
+              <div className="rounded-lg border border-obsidian-700 bg-obsidian-950 p-3 text-[11px] font-mono space-y-1.5">
+                <div className="flex items-center justify-between gap-2">
+                  <span className={ggufInfo.valid_gguf ? "text-emerald-300" : "text-rose-300"}>
+                    {ggufInfo.valid_gguf
+                      ? `VALID GGUF v${ggufInfo.version} (${ggufInfo.tensor_count} tensors, ${ggufInfo.metadata_kv_count} KV pairs)`
+                      : `INVALID MAGIC '${ggufInfo.magic}' (hashing skipped)`}
+                  </span>
+                  {ggufInfo.valid_gguf && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        void navigator.clipboard.writeText(ggufInfo.sha256);
+                        onToast("Copied GGUF SHA-256 digest.");
+                      }}
+                      className="inline-flex items-center gap-1 text-[10px] text-slate-400 hover:text-white"
+                    >
+                      <Copy className="w-3 h-3" /> Copy SHA-256
+                    </button>
+                  )}
                 </div>
                 <div className="text-slate-400 break-all">
                   Size: {ggufInfo.file_size_bytes.toLocaleString()} B · SHA-256: {ggufInfo.sha256}
