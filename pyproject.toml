@@ -33,6 +33,13 @@ dependencies = [
   "rich>=13.9.0,<15.0.0",
 ]
 
+[project.urls]
+Homepage = "https://github.com/opencleave-dev/localflow-ai"
+Repository = "https://github.com/opencleave-dev/localflow-ai"
+Documentation = "https://github.com/opencleave-dev/localflow-ai/tree/main/docs"
+Issues = "https://github.com/opencleave-dev/localflow-ai/issues"
+Changelog = "https://github.com/opencleave-dev/localflow-ai/blob/main/CHANGELOG.md"
+
 [project.scripts]
 localflow = "localflow.cli:app"
 
@@ -46,9 +53,6 @@ dev = [
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/localflow"]
-
-[tool.hatch.build.targets.wheel.force-include]
-"src/localflow/data" = "localflow/data"
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

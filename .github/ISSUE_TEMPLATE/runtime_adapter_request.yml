@@ -1,0 +1,29 @@
+name: Runtime Adapter Request
+description: Request or propose a new local inference runtime adapter (e.g., MLX, TensorRT-LLM, KoboldCpp).
+title: "[Adapter]: "
+labels: ["adapter", "enhancement"]
+body:
+  - type: input
+    id: runtime_name
+    attributes:
+      label: Runtime Name
+      placeholder: "e.g. mlx_lm.server, TensorRT-LLM, tabbyAPI"
+    validations:
+      required: true
+  - type: input
+    id: docs_url
+    attributes:
+      label: Official API / Documentation URL
+      placeholder: "https://..."
+    validations:
+      required: true
+  - type: textarea
+    id: endpoints
+    attributes:
+      label: Health, model listing, and inference endpoints
+      placeholder: |
+        - Health: GET /health
+        - Models: GET /v1/models
+        - Chat: POST /v1/chat/completions
+    validations:
+      required: true

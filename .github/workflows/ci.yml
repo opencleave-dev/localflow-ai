@@ -6,6 +6,13 @@ on:
   pull_request:
     branches: [main]
 
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   backend:
     name: Backend Lint, Typecheck & Pytest
@@ -15,7 +22,8 @@ jobs:
       - uses: astral-sh/setup-uv@v5
         with:
           python-version: "3.11"
-      - name: Install dependencies
+          enable-cache: true
+      - name: Install locked dependencies
         run: uv sync --locked --python 3.11
       - name: Ruff lint & format check
         run: |
@@ -47,3 +55,64 @@ jobs:
         run: npm test
       - name: Production Vite build
         run: npm run build
+      - name: Upload built frontend artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: frontend-dist
+          path: frontend/dist
+          retention-days: 1
+
+  e2e-smoke:
+    name: Full-Stack Unified Server Smoke Test
+    runs-on: ubuntu-latest
+    needs: [backend, frontend]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.11"
+          enable-cache: true
+      - name: Download built frontend
+        uses: actions/download-artifact@v4
+        with:
+          name: frontend-dist
+          path: frontend/dist
+      - name: Install locked dependencies
+        run: uv sync --locked --python 3.11
+      - name: CLI diagnostics & synthetic smoke
+        run: |
+          uv run localflow doctor
+          uv run localflow probe --json > /dev/null
+          uv run localflow advise --profile synthetic-rtx4070-12 --task coding --json > /dev/null
+          uv run localflow bench --runtime simulated --model qwen2.5-coder:7b-q4_k_m --profile synthetic-rtx4070-12 --json > /dev/null
+      - name: Boot unified server and verify SPA + API + OpenAI Gateway
+        run: |
+          uv run localflow serve --host 127.0.0.1 --port 8787 &
+          SERVER_PID=$!
+          trap "kill $SERVER_PID || true" EXIT
+          for i in $(seq 1 30); do
+            if curl -sf http://127.0.0.1:8787/health > /dev/null; then
+              break
+            fi
+            sleep 1
+          done
+          curl -sf http://127.0.0.1:8787/ | grep -q "LocalFlow AI"
+          curl -sf http://127.0.0.1:8787/api/v1/hardware | grep -q "profile_id"
+          curl -sf http://127.0.0.1:8787/v1/models | grep -q "list"
+
+  security:
+    name: Secret Scan & Packaging Hygiene
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Scan git history with Gitleaks
+        uses: gitleaks/gitleaks-action@v2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      - name: Check Python build packaging
+        uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.11"
+      - run: uv build

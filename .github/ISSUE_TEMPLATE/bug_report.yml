@@ -1,0 +1,47 @@
+name: Bug Report
+description: Report a bug in hardware probing, runtime discovery, Fit Advisor, Benchmark Lab, or the OpenAI gateway.
+title: "[Bug]: "
+labels: ["bug", "triage"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thank you for reporting an issue in **LocalFlow AI**. Please include hardware/runtime provenance details below without sharing private prompts or tokens.
+  - type: textarea
+    id: summary
+    attributes:
+      label: What happened?
+      description: Clear description of the unexpected behavior.
+    validations:
+      required: true
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. Run `uv run localflow probe`
+        2. ...
+    validations:
+      required: true
+  - type: dropdown
+    id: component
+    attributes:
+      label: Affected subsystem
+      options:
+        - Hardware Probe
+        - Runtime Adapter (Ollama / llama.cpp / LM Studio / vLLM / Simulated)
+        - Model Catalog & Downloads
+        - Fit Advisor
+        - Benchmark Lab
+        - Local API Gateway & Routing
+        - Web Dashboard (frontend)
+    validations:
+      required: true
+  - type: textarea
+    id: environment
+    attributes:
+      label: Host & Environment (redact tokens/paths if sensitive)
+      description: Paste sanitized output of `uv run localflow doctor` and `uv run localflow probe --json` if relevant.
+      render: shell
+    validations:
+      required: true

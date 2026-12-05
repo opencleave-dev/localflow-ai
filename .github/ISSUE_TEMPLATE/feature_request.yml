@@ -1,0 +1,27 @@
+name: Feature Request
+description: Propose a new capability, metric, or workflow improvement.
+title: "[Feat]: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem statement
+      description: What developer problem are you trying to solve?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed solution
+      description: Describe the API, CLI, or dashboard behavior you envision.
+    validations:
+      required: true
+  - type: checkboxes
+    id: principles
+    attributes:
+      label: LocalFlow Design Principles
+      options:
+        - label: Works offline-first or degrades gracefully when offline_mode=true
+        - label: Separates detected facts from estimates or simulated data
+        - label: Does not persist private prompt contents by default
