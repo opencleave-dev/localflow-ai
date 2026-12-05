@@ -1,0 +1,379 @@
+import { useState } from "react";
+import { AlertTriangle, BarChart3, Download, Play } from "lucide-react";
+import { api } from "../api";
+import type {
+  BenchmarkComparison,
+  BenchmarkRun,
+  BenchmarkSuiteInfo,
+  HardwareProfile,
+  RuntimeStatus,
+} from "../types";
+import { ModeBadge } from "./StatusBadge";
+
+interface BenchmarkLabViewProps {
+  hardware: HardwareProfile;
+  runtimes: RuntimeStatus[];
+  suites: BenchmarkSuiteInfo[];
+  runs: BenchmarkRun[];
+  preset?: { modelId: string; runtimeId: string; quant: string } | null;
+  onRefreshRuns: () => void;
+  onToast: (msg: string, tone?: "ok" | "error") => void;
+}
+
+export function BenchmarkLabView({
+  hardware,
+  runtimes,
+  suites,
+  runs,
+  preset,
+  onRefreshRuns,
+  onToast,
+}: BenchmarkLabViewProps) {
+  const onlineRuntimes = runtimes.filter((r) => r.status === "online");
+  const [runtimeId, setRuntimeId] = useState(preset?.runtimeId || onlineRuntimes[0]?.runtime_id || "simulated");
+  const [modelId, setModelId] = useState(preset?.modelId || "qwen2.5-coder:7b-q4_k_m");
+  const [quant, setQuant] = useState(preset?.quant || "Q4_K_M");
+  const [suiteId, setSuiteId] = useState(suites[0]?.suite_id || "coding_python_algo");
+  const [contextTokens, setContextTokens] = useState(4096);
+  const [running, setRunning] = useState(false);
+  const [selectedIds, setSelectedIds] = useState<string[]>([]);
+  const [comparison, setComparison] = useState<BenchmarkComparison | null>(null);
+
+  const selectedRuntime = runtimes.find((r) => r.runtime_id === runtimeId);
+
+  const handleRun = async () => {
+    setRunning(true);
+    try {
+      const created = await api.runBenchmark({
+        runtime_id: runtimeId,
+        model_id: modelId,
+        quant,
+        suite_id: suiteId,
+        context_tokens: contextTokens,
+        hardware_profile_id: hardware.profile_id,
+      });
+      onToast(`Completed ${created.run_mode.toUpperCase()} benchmark (${created.avg_tps} tok/s).`);
+      onRefreshRuns();
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : "Benchmark run failed", "error");
+    } finally {
+      setRunning(false);
+    }
+  };
+
+  const toggleSelect = (id: string) => {
+    setSelectedIds((prev) =>
+      prev.includes(id) ? prev.filter((item) => item !== id) : prev.length < 4 ? [...prev, id] : prev
+    );
+  };
+
+  const handleCompare = async () => {
+    if (selectedIds.length < 2) {
+      onToast("Select 2 to 4 benchmark runs to compare side-by-side.", "error");
+      return;
+    }
+    try {
+      const cmp = await api.compareBenchmarks(selectedIds);
+      setComparison(cmp);
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : "Comparison failed", "error");
+    }
+  };
+
+  const maxTps = Math.max(1, ...runs.slice(0, 8).map((r) => r.avg_tps));
+
+  return (
+    <div className="space-y-6">
+      <div className="flex flex-wrap items-center justify-between gap-4">
+        <div>
+          <h1 className="text-2xl font-semibold tracking-tight text-white">Reproducible Benchmark Lab</h1>
+          <p className="text-sm text-slate-400 mt-1">
+            Measure TTFT, generation TPS, load latency, and deterministic task quality. Simulated runs are never labeled as hardware runs.
+          </p>
+        </div>
+        <div className="flex items-center gap-2">
+          <a
+            href="/api/v1/benchmarks/export?format=json"
+            className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg bg-obsidian-800 hover:bg-obsidian-700 border border-obsidian-700 text-xs text-slate-200"
+          >
+            <Download className="w-3.5 h-3.5" /> Export JSON
+          </a>
+          <a
+            href="/api/v1/benchmarks/export?format=csv"
+            className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg bg-obsidian-800 hover:bg-obsidian-700 border border-obsidian-700 text-xs text-slate-200"
+          >
+            <Download className="w-3.5 h-3.5" /> Export CSV
+          </a>
+        </div>
+      </div>
+
+      {/* Benchmark Launcher */}
+      <div className="rounded-xl border border-obsidian-700 bg-obsidian-900/90 p-5 space-y-4">
+        <div className="flex items-center justify-between">
+          <h2 className="text-sm font-semibold uppercase tracking-wider font-mono text-slate-300">
+            Configure Benchmark Run
+          </h2>
+          <ModeBadge isSimulated={Boolean(selectedRuntime?.is_simulated)} />
+        </div>
+
+        <div className="grid grid-cols-1 md:grid-cols-5 gap-3 items-end">
+          <div>
+            <label className="block text-xs font-mono text-slate-400 mb-1">Runtime</label>
+            <select
+              value={runtimeId}
+              onChange={(e) => setRuntimeId(e.target.value)}
+              aria-label="Benchmark Runtime"
+              className="w-full px-3 py-2 rounded-lg bg-obsidian-950 border border-obsidian-700 text-xs font-mono text-white"
+            >
+              {runtimes.map((rt) => (
+                <option key={rt.runtime_id} value={rt.runtime_id}>
+                  {rt.display_name} ({rt.status})
+                </option>
+              ))}
+            </select>
+          </div>
+
+          <div>
+            <label className="block text-xs font-mono text-slate-400 mb-1">Model Identifier</label>
+            <input
+              type="text"
+              value={modelId}
+              onChange={(e) => setModelId(e.target.value)}
+              aria-label="Benchmark Model"
+              className="w-full px-3 py-2 rounded-lg bg-obsidian-950 border border-obsidian-700 text-xs font-mono text-white"
+            />
+          </div>
+
+          <div>
+            <label className="block text-xs font-mono text-slate-400 mb-1">Quantization</label>
+            <input
+              type="text"
+              value={quant}
+              onChange={(e) => setQuant(e.target.value)}
+              aria-label="Benchmark Quantization"
+              className="w-full px-3 py-2 rounded-lg bg-obsidian-950 border border-obsidian-700 text-xs font-mono text-white"
+            />
+          </div>
+
+          <div>
+            <label className="block text-xs font-mono text-slate-400 mb-1">Reproducible Suite</label>
+            <select
+              value={suiteId}
+              onChange={(e) => setSuiteId(e.target.value)}
+              aria-label="Benchmark Suite"
+              className="w-full px-3 py-2 rounded-lg bg-obsidian-950 border border-obsidian-700 text-xs font-mono text-white"
+            >
+              {suites.map((s) => (
+                <option key={s.suite_id} value={s.suite_id}>
+                  {s.name}
+                </option>
+              ))}
+            </select>
+          </div>
+
+          <button
+            onClick={handleRun}
+            disabled={running}
+            className="inline-flex items-center justify-center gap-2 px-4 py-2 rounded-lg bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-semibold text-sm transition disabled:opacity-50"
+          >
+            <Play className="w-4 h-4" />
+            {running ? "Running..." : "Run Suite"}
+          </button>
+        </div>
+
+        <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-400">
+          <span>
+            Suite evaluation: <span className="text-slate-200">{suites.find((s) => s.suite_id === suiteId)?.evaluation_method}</span>
+          </span>
+          <label className="flex items-center gap-2 font-mono">
+            Context:
+            <select
+              value={contextTokens}
+              onChange={(e) => setContextTokens(Number(e.target.value))}
+              className="px-2 py-1 rounded bg-obsidian-950 border border-obsidian-700 text-white"
+            >
+              <option value={4096}>4,096</option>
+              <option value={8192}>8,192</option>
+              <option value={16384}>16,384</option>
+              <option value={32768}>32,768</option>
+            </select>
+          </label>
+        </div>
+      </div>
+
+      {/* Throughput Bar Chart */}
+      {runs.length > 0 && (
+        <div className="rounded-xl border border-obsidian-700 bg-obsidian-900/90 p-5 space-y-3">
+          <div className="flex items-center justify-between">
+            <h3 className="text-sm font-semibold text-white flex items-center gap-2">
+              <BarChart3 className="w-4 h-4 text-sky-400" />
+              Throughput Comparison (Tokens / Sec)
+            </h3>
+            <span className="text-xs text-slate-400">Latest {Math.min(8, runs.length)} runs</span>
+          </div>
+          <div className="space-y-2.5">
+            {runs.slice(0, 8).map((run) => (
+              <div key={run.run_id} className="space-y-1">
+                <div className="flex items-center justify-between text-xs font-mono">
+                  <div className="flex items-center gap-2 truncate">
+                    <span className="text-slate-200">{run.model_id}</span>
+                    <span className="text-slate-500">({run.runtime_id})</span>
+                    <ModeBadge isSimulated={run.run_mode === "simulated"} />
+                  </div>
+                  <span className="text-emerald-300 tabular-nums shrink-0">
+                    {run.avg_tps} tok/s · {run.avg_ttft_ms}ms TTFT
+                  </span>
+                </div>
+                <div className="h-2 w-full bg-obsidian-800 rounded-full overflow-hidden">
+                  <div
+                    className={`h-full rounded-full ${
+                      run.run_mode === "simulated" ? "bg-amber-400/80" : "bg-emerald-400"
+                    }`}
+                    style={{ width: `${Math.max(4, Math.round((run.avg_tps / maxTps) * 100))}%` }}
+                  />
+                </div>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
+
+      {/* Side-by-Side Comparison */}
+      {comparison && (
+        <div className="rounded-xl border border-sky-500/40 bg-obsidian-900 p-5 space-y-4">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <h3 className="text-base font-semibold text-white">Side-by-Side Comparison</h3>
+            <button onClick={() => setComparison(null)} className="text-xs text-slate-400 hover:text-white">
+              Close comparison
+            </button>
+          </div>
+          {comparison.warning && (
+            <div className="rounded-lg border border-amber-500/35 bg-amber-500/10 p-3 flex items-center gap-2 text-xs text-amber-200">
+              <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0" />
+              {comparison.warning}
+            </div>
+          )}
+          <div className="overflow-x-auto">
+            <table className="w-full text-xs text-left font-mono tabular-nums">
+              <thead>
+                <tr className="border-b border-obsidian-700 text-slate-400">
+                  <th className="py-2 pr-4">Metric</th>
+                  {comparison.runs.map((r) => (
+                    <th key={r.run_id} className="py-2 px-3 text-white">
+                      {r.model_id} ({r.run_mode})
+                    </th>
+                  ))}
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-obsidian-800">
+                <tr>
+                  <td className="py-2 pr-4 text-slate-400">Runtime / Quant</td>
+                  {comparison.runs.map((r) => (
+                    <td key={r.run_id} className="py-2 px-3 text-slate-200">
+                      {r.runtime_id} · {r.quant}
+                    </td>
+                  ))}
+                </tr>
+                <tr>
+                  <td className="py-2 pr-4 text-slate-400">Generation Speed</td>
+                  {comparison.runs.map((r) => (
+                    <td
+                      key={r.run_id}
+                      className={`py-2 px-3 ${
+                        r.run_id === comparison.fastest_tps_run_id ? "text-emerald-300 font-bold" : "text-slate-200"
+                      }`}
+                    >
+                      {r.avg_tps} tok/s
+                    </td>
+                  ))}
+                </tr>
+                <tr>
+                  <td className="py-2 pr-4 text-slate-400">Time to First Token</td>
+                  {comparison.runs.map((r) => (
+                    <td
+                      key={r.run_id}
+                      className={`py-2 px-3 ${
+                        r.run_id === comparison.lowest_ttft_run_id ? "text-emerald-300 font-bold" : "text-slate-200"
+                      }`}
+                    >
+                      {r.avg_ttft_ms} ms
+                    </td>
+                  ))}
+                </tr>
+                <tr>
+                  <td className="py-2 pr-4 text-slate-400">Task Quality Score</td>
+                  {comparison.runs.map((r) => (
+                    <td key={r.run_id} className="py-2 px-3 text-slate-200">
+                      {Math.round(r.quality_score * 100)}%
+                    </td>
+                  ))}
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+      )}
+
+      {/* History Table */}
+      <div className="rounded-xl border border-obsidian-700 bg-obsidian-900/90 p-5 space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <h3 className="text-base font-semibold text-white">Saved Benchmark Runs ({runs.length})</h3>
+          <button
+            onClick={handleCompare}
+            disabled={selectedIds.length < 2}
+            className="px-3 py-1.5 rounded-lg bg-sky-500/20 hover:bg-sky-500/30 border border-sky-500/40 text-xs font-medium text-sky-300 disabled:opacity-40"
+          >
+            Compare Selected ({selectedIds.length})
+          </button>
+        </div>
+
+        {runs.length === 0 ? (
+          <p className="text-xs text-slate-400 py-4">No benchmark runs stored in SQLite yet.</p>
+        ) : (
+          <div className="overflow-x-auto">
+            <table className="w-full text-xs text-left">
+              <thead>
+                <tr className="border-b border-obsidian-700 text-slate-400 font-mono">
+                  <th className="py-2 pr-2">Cmp</th>
+                  <th className="py-2 pr-3">Model</th>
+                  <th className="py-2 pr-3">Mode</th>
+                  <th className="py-2 pr-3">Suite</th>
+                  <th className="py-2 pr-3">TTFT</th>
+                  <th className="py-2 pr-3">TPS</th>
+                  <th className="py-2 pr-3">Quality</th>
+                  <th className="py-2">Profile</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-obsidian-800 font-mono tabular-nums">
+                {runs.map((run) => (
+                  <tr key={run.run_id} className="hover:bg-obsidian-850/60">
+                    <td className="py-2.5 pr-2">
+                      <input
+                        type="checkbox"
+                        checked={selectedIds.includes(run.run_id)}
+                        onChange={() => toggleSelect(run.run_id)}
+                        aria-label={`Select run ${run.run_id}`}
+                      />
+                    </td>
+                    <td className="py-2.5 pr-3 text-white">
+                      {run.model_id}
+                      <span className="text-slate-500 ml-1">({run.runtime_id})</span>
+                    </td>
+                    <td className="py-2.5 pr-3">
+                      <ModeBadge isSimulated={run.run_mode === "simulated"} />
+                    </td>
+                    <td className="py-2.5 pr-3 text-slate-300">{run.suite_id}</td>
+                    <td className="py-2.5 pr-3 text-slate-200">{run.avg_ttft_ms} ms</td>
+                    <td className="py-2.5 pr-3 text-emerald-300">{run.avg_tps}</td>
+                    <td className="py-2.5 pr-3 text-slate-200">{Math.round(run.quality_score * 100)}%</td>
+                    <td className="py-2.5 text-slate-400 truncate max-w-[180px]">{run.hardware_profile_id}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}

@@ -1,0 +1,476 @@
+import { useState } from "react";
+import { Check, Copy, GitBranch, KeyRound, Play, Plus, Shield, Trash2 } from "lucide-react";
+import { api } from "../api";
+import type {
+  GatewayConfigPublic,
+  GatewayLogEntry,
+  GatewayTokenPublic,
+  LatencyPreference,
+  PrivacyPreference,
+  RouteExplainResponse,
+  RoutingRule,
+  TaskType,
+} from "../types";
+
+interface GatewayRoutingViewProps {
+  rules: RoutingRule[];
+  tokens: GatewayTokenPublic[];
+  logs: GatewayLogEntry[];
+  config: GatewayConfigPublic | null;
+  requireLocalhostAuth: boolean;
+  onRefresh: () => void;
+  onToast: (msg: string, tone?: "ok" | "error") => void;
+}
+
+export function GatewayRoutingView({
+  rules,
+  tokens,
+  logs,
+  config,
+  requireLocalhostAuth,
+  onRefresh,
+  onToast,
+}: GatewayRoutingViewProps) {
+  const [explainTask, setExplainTask] = useState<TaskType>("coding");
+  const [explainContext, setExplainContext] = useState(4096);
+  const [explainLatency, setExplainLatency] = useState<LatencyPreference>("balanced");
+  const [explainResult, setExplainResult] = useState<RouteExplainResponse | null>(null);
+
+  const [newRuleName, setNewRuleName] = useState("");
+  const [newTask, setNewTask] = useState<TaskType | "any">("coding");
+  const [newRuntime, setNewRuntime] = useState("ollama");
+  const [newModel, setNewModel] = useState("qwen2.5-coder:7b");
+  const [newFallbackRuntime, setNewFallbackRuntime] = useState("simulated");
+  const [newFallbackModel, setNewFallbackModel] = useState("qwen2.5-coder:7b-q4_k_m");
+
+  const [tokenLabel, setTokenLabel] = useState("local-sdk-client");
+  const [createdToken, setCreatedToken] = useState<string | null>(null);
+
+  const [testPrompt, setTestPrompt] = useState("Write a Python binary_search function.");
+  const [testReply, setTestReply] = useState<string | null>(null);
+  const [copied, setCopied] = useState(false);
+
+  const handleExplain = async () => {
+    try {
+      const res = await api.explainRoute({
+        task: explainTask,
+        modality: explainTask === "embeddings" ? "embeddings" : explainTask === "vision" ? "vision" : "text",
+        context_tokens: explainContext,
+        latency_preference: explainLatency,
+        privacy_mode: "strict_local",
+      });
+      setExplainResult(res);
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : "Route explain failed", "error");
+    }
+  };
+
+  const handleCreateRule = async () => {
+    if (!newRuleName.trim()) {
+      onToast("Enter a rule name first.", "error");
+      return;
+    }
+    try {
+      await api.createRoute({
+        name: newRuleName.trim(),
+        priority: 15,
+        enabled: true,
+        task: newTask,
+        modality: newTask === "embeddings" ? "embeddings" : "text",
+        max_context: 16384,
+        latency_preference: "any",
+        privacy_mode: "strict_local" as PrivacyPreference,
+        target_runtime: newRuntime,
+        target_model: newModel,
+        fallback_runtime: newFallbackRuntime || null,
+        fallback_model: newFallbackModel || null,
+      });
+      setNewRuleName("");
+      onToast("Created new local routing rule.");
+      onRefresh();
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : "Failed to create rule", "error");
+    }
+  };
+
+  const handleCreateToken = async () => {
+    try {
+      const created = await api.createToken(tokenLabel || "local-client");
+      setCreatedToken(created.plaintext_token);
+      onToast("Created bearer token — copy it now (shown only once).");
+      onRefresh();
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : "Failed to create token", "error");
+    }
+  };
+
+  const handleTestGateway = async () => {
+    try {
+      const res = await api.testGatewayChat({
+        model: "auto",
+        task: explainTask,
+        prompt: testPrompt,
+        token: createdToken ?? undefined,
+      });
+      setTestReply(JSON.stringify(res, null, 2));
+      onToast("Gateway /v1/chat/completions responded.");
+      onRefresh();
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : "Gateway call failed", "error");
+    }
+  };
+
+  const baseUrl = config?.openai_base_url ?? "http://127.0.0.1:8787/v1";
+  const sdkSnippet = `from openai import OpenAI
+
+client = OpenAI(
+    base_url="${baseUrl}",
+    api_key="${createdToken ?? "local-dev-token"}",
+)
+resp = client.chat.completions.create(
+    model="auto",
+    messages=[{"role": "user", "content": "Write a Python binary_search function."}],
+)
+print(resp.choices[0].message.content)`;
+
+  return (
+    <div className="space-y-6">
+      <div>
+        <h1 className="text-2xl font-semibold tracking-tight text-white">Local API Gateway &amp; Task Routing</h1>
+        <p className="text-sm text-slate-400 mt-1">
+          OpenAI-compatible local gateway bound strictly to localhost by default, with explainable rule evaluation and zero prompt logging.
+        </p>
+      </div>
+
+      {/* Explain / Dry-Run Simulator + Live Gateway Call */}
+      <div className="grid grid-cols-1 xl:grid-cols-2 gap-6">
+        <div className="rounded-xl border border-obsidian-700 bg-obsidian-900/90 p-5 space-y-4">
+          <h2 className="text-base font-semibold text-white flex items-center gap-2">
+            <GitBranch className="w-4 h-4 text-sky-400" />
+            Dry-Run / Explain Route Simulator
+          </h2>
+
+          <div className="grid grid-cols-3 gap-3">
+            <div>
+              <label className="block text-xs font-mono text-slate-400 mb-1">Task</label>
+              <select
+                value={explainTask}
+                onChange={(e) => setExplainTask(e.target.value as TaskType)}
+                aria-label="Explain Task"
+                className="w-full px-2.5 py-2 rounded-lg bg-obsidian-950 border border-obsidian-700 text-xs text-white"
+              >
+                <option value="coding">coding</option>
+                <option value="chat">chat</option>
+                <option value="reasoning">reasoning</option>
+                <option value="embeddings">embeddings</option>
+              </select>
+            </div>
+            <div>
+              <label className="block text-xs font-mono text-slate-400 mb-1">Context</label>
+              <input
+                type="number"
+                value={explainContext}
+                onChange={(e) => setExplainContext(Number(e.target.value))}
+                className="w-full px-2.5 py-2 rounded-lg bg-obsidian-950 border border-obsidian-700 text-xs font-mono text-white"
+              />
+            </div>
+            <div>
+              <label className="block text-xs font-mono text-slate-400 mb-1">Latency</label>
+              <select
+                value={explainLatency}
+                onChange={(e) => setExplainLatency(e.target.value as LatencyPreference)}
+                className="w-full px-2.5 py-2 rounded-lg bg-obsidian-950 border border-obsidian-700 text-xs text-white"
+              >
+                <option value="balanced">balanced</option>
+                <option value="fastest">fastest</option>
+                <option value="highest_quality">highest_quality</option>
+              </select>
+            </div>
+          </div>
+
+          <button
+            onClick={handleExplain}
+            className="inline-flex items-center gap-2 px-3.5 py-2 rounded-lg bg-sky-500/20 hover:bg-sky-500/30 border border-sky-500/40 text-xs font-medium text-sky-300"
+          >
+            <Play className="w-3.5 h-3.5" /> Explain Route Resolution
+          </button>
+
+          {explainResult && (
+            <div className="rounded-lg border border-obsidian-700 bg-obsidian-950 p-3.5 space-y-2 text-xs">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="font-semibold text-white">
+                  Selected: {explainResult.selected_runtime ?? "NONE"} / {explainResult.selected_model ?? "N/A"}
+                </span>
+                {explainResult.used_fallback && (
+                  <span className="px-2 py-0.5 rounded bg-amber-500/15 text-amber-300 font-mono">FALLBACK USED</span>
+                )}
+              </div>
+              <div className="space-y-1.5 pt-1">
+                {explainResult.steps.map((step) => (
+                  <div
+                    key={step.rule_id}
+                    className={`rounded border px-2.5 py-1.5 font-mono ${
+                      step.matched
+                        ? "border-emerald-500/40 bg-emerald-500/10 text-emerald-200"
+                        : "border-obsidian-800 bg-obsidian-900/50 text-slate-400"
+                    }`}
+                  >
+                    [{step.matched ? "MATCH" : "SKIP"}] {step.rule_name}: {step.reason}
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+        </div>
+
+        {/* Gateway Playground + Snippet */}
+        <div className="rounded-xl border border-obsidian-700 bg-obsidian-900/90 p-5 space-y-4">
+          <div className="flex items-center justify-between">
+            <h2 className="text-base font-semibold text-white">OpenAI-Compatible Gateway Tester</h2>
+            <span className="text-xs font-mono text-emerald-300">{baseUrl}</span>
+          </div>
+
+          <div className="space-y-2">
+            <textarea
+              rows={2}
+              value={testPrompt}
+              onChange={(e) => setTestPrompt(e.target.value)}
+              aria-label="Gateway test prompt"
+              className="w-full px-3 py-2 rounded-lg bg-obsidian-950 border border-obsidian-700 text-xs font-mono text-white"
+            />
+            <button
+              onClick={handleTestGateway}
+              className="inline-flex items-center gap-2 px-3.5 py-2 rounded-lg bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-semibold text-xs"
+            >
+              <Play className="w-3.5 h-3.5" /> Send POST /v1/chat/completions
+            </button>
+          </div>
+
+          {testReply && (
+            <pre className="rounded-lg border border-obsidian-700 bg-obsidian-950 p-3 text-[11px] font-mono text-emerald-200 overflow-x-auto max-h-44">
+              {testReply}
+            </pre>
+          )}
+
+          <div className="space-y-1.5">
+            <div className="flex items-center justify-between text-xs text-slate-400">
+              <span>Example Python OpenAI Client</span>
+              <button
+                onClick={() => {
+                  navigator.clipboard?.writeText(sdkSnippet);
+                  setCopied(true);
+                  setTimeout(() => setCopied(false), 1500);
+                }}
+                className="inline-flex items-center gap-1 text-sky-400 hover:text-sky-300"
+              >
+                {copied ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
+                {copied ? "Copied" : "Copy"}
+              </button>
+            </div>
+            <pre className="rounded-lg border border-obsidian-700 bg-obsidian-950 p-3 text-[11px] font-mono text-slate-300 overflow-x-auto">
+              {sdkSnippet}
+            </pre>
+          </div>
+        </div>
+      </div>
+
+      {/* Routing Rules Table + Add Form */}
+      <div className="rounded-xl border border-obsidian-700 bg-obsidian-900/90 p-5 space-y-4">
+        <h2 className="text-base font-semibold text-white">Routing Rules (Priority Order)</h2>
+
+        <div className="grid grid-cols-1 md:grid-cols-3 lg:grid-cols-7 gap-2.5 items-end">
+          <input
+            type="text"
+            value={newRuleName}
+            onChange={(e) => setNewRuleName(e.target.value)}
+            placeholder="Rule name..."
+            className="px-3 py-2 rounded-lg bg-obsidian-950 border border-obsidian-700 text-xs text-white"
+          />
+          <select
+            value={newTask}
+            onChange={(e) => setNewTask(e.target.value as TaskType | "any")}
+            className="px-2.5 py-2 rounded-lg bg-obsidian-950 border border-obsidian-700 text-xs text-white"
+          >
+            <option value="coding">coding</option>
+            <option value="chat">chat</option>
+            <option value="reasoning">reasoning</option>
+            <option value="embeddings">embeddings</option>
+            <option value="any">any</option>
+          </select>
+          <input
+            type="text"
+            value={newRuntime}
+            onChange={(e) => setNewRuntime(e.target.value)}
+            placeholder="Primary runtime"
+            className="px-3 py-2 rounded-lg bg-obsidian-950 border border-obsidian-700 text-xs font-mono text-white"
+          />
+          <input
+            type="text"
+            value={newModel}
+            onChange={(e) => setNewModel(e.target.value)}
+            placeholder="Primary model"
+            className="px-3 py-2 rounded-lg bg-obsidian-950 border border-obsidian-700 text-xs font-mono text-white"
+          />
+          <input
+            type="text"
+            value={newFallbackRuntime}
+            onChange={(e) => setNewFallbackRuntime(e.target.value)}
+            placeholder="Fallback runtime"
+            className="px-3 py-2 rounded-lg bg-obsidian-950 border border-obsidian-700 text-xs font-mono text-white"
+          />
+          <input
+            type="text"
+            value={newFallbackModel}
+            onChange={(e) => setNewFallbackModel(e.target.value)}
+            placeholder="Fallback model"
+            className="px-3 py-2 rounded-lg bg-obsidian-950 border border-obsidian-700 text-xs font-mono text-white"
+          />
+          <button
+            onClick={handleCreateRule}
+            className="inline-flex items-center justify-center gap-1.5 px-3 py-2 rounded-lg bg-emerald-500/20 hover:bg-emerald-500/30 border border-emerald-500/40 text-xs text-emerald-300 font-medium"
+          >
+            <Plus className="w-3.5 h-3.5" /> Add Rule
+          </button>
+        </div>
+
+        <div className="space-y-2">
+          {rules.map((rule) => (
+            <div
+              key={rule.rule_id}
+              className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-obsidian-700 bg-obsidian-950/70 px-3.5 py-2.5 text-xs"
+            >
+              <div>
+                <div className="font-semibold text-white">
+                  P{rule.priority} · {rule.name}{" "}
+                  <span className="font-mono text-slate-400">({rule.task} / {rule.privacy_mode})</span>
+                </div>
+                <div className="font-mono text-slate-400 mt-0.5">
+                  Primary: {rule.target_runtime}/{rule.target_model}
+                  {rule.fallback_runtime ? ` → Fallback: ${rule.fallback_runtime}/${rule.fallback_model}` : ""}
+                </div>
+              </div>
+              <div className="flex items-center gap-2">
+                <button
+                  onClick={async () => {
+                    await api.toggleRoute(rule.rule_id, !rule.enabled);
+                    onRefresh();
+                  }}
+                  className={`px-2.5 py-1 rounded font-mono ${
+                    rule.enabled
+                      ? "bg-emerald-500/15 text-emerald-300 border border-emerald-500/30"
+                      : "bg-obsidian-800 text-slate-400 border border-obsidian-700"
+                  }`}
+                >
+                  {rule.enabled ? "ENABLED" : "DISABLED"}
+                </button>
+                <button
+                  onClick={async () => {
+                    await api.deleteRoute(rule.rule_id);
+                    onRefresh();
+                  }}
+                  aria-label={`Delete rule ${rule.name}`}
+                  className="p-1.5 rounded text-slate-400 hover:text-rose-300"
+                >
+                  <Trash2 className="w-3.5 h-3.5" />
+                </button>
+              </div>
+            </div>
+          ))}
+        </div>
+      </div>
+
+      {/* Gateway Auth Tokens & Zero-Prompt Logs */}
+      <div className="grid grid-cols-1 xl:grid-cols-2 gap-6">
+        <div className="rounded-xl border border-obsidian-700 bg-obsidian-900/90 p-5 space-y-4">
+          <div className="flex items-center justify-between">
+            <h2 className="text-base font-semibold text-white flex items-center gap-2">
+              <KeyRound className="w-4 h-4 text-amber-400" />
+              Local / LAN Auth Tokens
+            </h2>
+            <label className="flex items-center gap-2 text-xs text-slate-300 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={requireLocalhostAuth}
+                onChange={async (e) => {
+                  try {
+                    await api.setLocalhostAuth(e.target.checked);
+                    onRefresh();
+                  } catch (err) {
+                    onToast(err instanceof Error ? err.message : "Could not toggle auth", "error");
+                  }
+                }}
+              />
+              Require token on localhost
+            </label>
+          </div>
+
+          <div className="flex gap-2">
+            <input
+              type="text"
+              value={tokenLabel}
+              onChange={(e) => setTokenLabel(e.target.value)}
+              placeholder="Token label"
+              className="flex-1 px-3 py-2 rounded-lg bg-obsidian-950 border border-obsidian-700 text-xs text-white"
+            />
+            <button
+              onClick={handleCreateToken}
+              className="px-3 py-2 rounded-lg bg-amber-500/20 hover:bg-amber-500/30 border border-amber-500/40 text-xs font-medium text-amber-300"
+            >
+              Generate Token
+            </button>
+          </div>
+
+          {createdToken && (
+            <div className="rounded-lg border border-emerald-500/40 bg-emerald-500/10 p-3 text-xs font-mono text-emerald-200 break-all">
+              Save now (shown once): <strong>{createdToken}</strong>
+            </div>
+          )}
+
+          <div className="space-y-2">
+            {tokens.map((t) => (
+              <div key={t.token_id} className="flex items-center justify-between rounded-lg border border-obsidian-700 bg-obsidian-950 px-3 py-2 text-xs font-mono">
+                <div>
+                  <span className="text-white">{t.label}</span>{" "}
+                  <span className="text-slate-400">({t.prefix}…)</span>
+                </div>
+                <button
+                  onClick={async () => {
+                    await api.revokeToken(t.token_id);
+                    onRefresh();
+                  }}
+                  className="text-rose-300 hover:text-rose-200"
+                >
+                  Revoke
+                </button>
+              </div>
+            ))}
+          </div>
+        </div>
+
+        <div className="rounded-xl border border-obsidian-700 bg-obsidian-900/90 p-5 space-y-3">
+          <h2 className="text-base font-semibold text-white flex items-center gap-2">
+            <Shield className="w-4 h-4 text-emerald-400" />
+            Gateway Metadata Audit Log (Zero Prompt Storage)
+          </h2>
+          {logs.length === 0 ? (
+            <p className="text-xs text-slate-400">No gateway calls recorded yet.</p>
+          ) : (
+            <div className="space-y-2 max-h-64 overflow-y-auto">
+              {logs.map((log) => (
+                <div key={log.log_id} className="rounded-lg border border-obsidian-700 bg-obsidian-950 px-3 py-2 text-xs font-mono flex items-center justify-between gap-2">
+                  <div className="truncate">
+                    <span className="text-white">{log.endpoint}</span> · {log.runtime_id ?? "blocked"}/
+                    {log.model_id ?? "-"} · <span className="text-amber-300">{log.run_mode}</span>
+                  </div>
+                  <div className="text-slate-400 shrink-0">
+                    HTTP {log.status_code} · {log.latency_ms}ms
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}

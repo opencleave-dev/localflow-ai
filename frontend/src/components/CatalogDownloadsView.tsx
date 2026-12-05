@@ -1,0 +1,398 @@
+import { useState } from "react";
+import { CheckCircle2, Download, Globe, Lock, Search, ShieldAlert, XCircle } from "lucide-react";
+import { api } from "../api";
+import type { DownloadJob, ModelCatalogEntry } from "../types";
+
+interface CatalogDownloadsViewProps {
+  catalog: ModelCatalogEntry[];
+  downloads: DownloadJob[];
+  defaultModelsDir: string;
+  offlineMode: boolean;
+  onRefreshDownloads: () => void;
+  onToast: (msg: string, tone?: "ok" | "error") => void;
+}
+
+export function CatalogDownloadsView({
+  catalog,
+  downloads,
+  defaultModelsDir,
+  offlineMode,
+  onRefreshDownloads,
+  onToast,
+}: CatalogDownloadsViewProps) {
+  const [search, setSearch] = useState("");
+  const [taskFilter, setTaskFilter] = useState("any");
+  const [selectedModel, setSelectedModel] = useState<ModelCatalogEntry | null>(catalog[0] ?? null);
+  const [selectedQuant, setSelectedQuant] = useState<string>(catalog[0]?.variants[0]?.quant ?? "Q4_K_M");
+  const [selectedRuntime, setSelectedRuntime] = useState<string>(
+    catalog[0]?.variants[0]?.supported_runtimes[0] ?? "simulated"
+  );
+  const [destDir, setDestDir] = useState(defaultModelsDir || ".localflow/models");
+  const [licenseAccepted, setLicenseAccepted] = useState(false);
+  const [simulateDownload, setSimulateDownload] = useState(true);
+  const [hfResults, setHfResults] = useState<Array<Record<string, unknown>>>([]);
+  const [hfLoading, setHfLoading] = useState(false);
+
+  const filtered = catalog.filter((entry) => {
+    const q = search.trim().toLowerCase();
+    const matchesSearch =
+      !q ||
+      entry.name.toLowerCase().includes(q) ||
+      entry.provider.toLowerCase().includes(q) ||
+      entry.license_id.toLowerCase().includes(q) ||
+      entry.tags.some((t) => t.toLowerCase().includes(q));
+    const matchesTask = taskFilter === "any" || entry.tasks.includes(taskFilter as ModelCatalogEntry["tasks"][number]);
+    return matchesSearch && matchesTask;
+  });
+
+  const handleSelectModel = (entry: ModelCatalogEntry) => {
+    setSelectedModel(entry);
+    const firstVariant = entry.variants[0];
+    if (firstVariant) {
+      setSelectedQuant(firstVariant.quant);
+      setSelectedRuntime(firstVariant.supported_runtimes[0] ?? "simulated");
+    }
+    setLicenseAccepted(!entry.requires_license_acceptance);
+  };
+
+  const activeVariant =
+    selectedModel?.variants.find((v) => v.quant === selectedQuant) ?? selectedModel?.variants[0];
+
+  const handleStartDownload = async () => {
+    if (!selectedModel || !activeVariant) return;
+    try {
+      await api.startDownload({
+        model_id: selectedModel.model_id,
+        quant: activeVariant.quant,
+        runtime_id: selectedRuntime,
+        destination_dir: destDir,
+        accepted_license_id:
+          !selectedModel.requires_license_acceptance || licenseAccepted ? selectedModel.license_id : null,
+        simulate: simulateDownload,
+      });
+      onToast(`Started ${simulateDownload ? "simulated" : "real"} download for ${selectedModel.name}.`);
+      onRefreshDownloads();
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : "Download failed", "error");
+    }
+  };
+
+  const handleCancel = async (jobId: string) => {
+    try {
+      await api.cancelDownload(jobId);
+      onToast("Cancelled download and removed partial temporary artifact.");
+      onRefreshDownloads();
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : "Cancel failed", "error");
+    }
+  };
+
+  const handleHfSearch = async () => {
+    setHfLoading(true);
+    try {
+      const res = await api.lookupHuggingFace(search || "qwen2.5");
+      setHfResults(res.items);
+      onToast(`Loaded ${res.items.length} live Hugging Face GGUF entries.`);
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : "Hugging Face lookup blocked", "error");
+    } finally {
+      setHfLoading(false);
+    }
+  };
+
+  return (
+    <div className="space-y-6">
+      <div className="flex flex-wrap items-center justify-between gap-4">
+        <div>
+          <h1 className="text-2xl font-semibold tracking-tight text-white">Model Catalog &amp; Safe Downloads</h1>
+          <p className="text-sm text-slate-400 mt-1">
+            Browse verified open-weight metadata offline, inspect licenses before pull, and verify quantization trade-offs.
+          </p>
+        </div>
+        <button
+          onClick={handleHfSearch}
+          disabled={hfLoading}
+          className="inline-flex items-center gap-2 px-3.5 py-2 rounded-lg bg-obsidian-800 hover:bg-obsidian-700 border border-obsidian-700 text-xs font-medium text-slate-200 disabled:opacity-50"
+        >
+          {offlineMode ? <Lock className="w-3.5 h-3.5 text-amber-400" /> : <Globe className="w-3.5 h-3.5 text-sky-400" />}
+          {hfLoading ? "Querying Hub..." : offlineMode ? "Live HF Lookup (Blocked in Offline Mode)" : "Verify on Hugging Face Hub"}
+        </button>
+      </div>
+
+      {/* Filters */}
+      <div className="flex flex-wrap gap-3">
+        <div className="relative flex-1 min-w-[220px]">
+          <Search className="w-4 h-4 text-slate-400 absolute left-3 top-2.5" />
+          <input
+            type="text"
+            value={search}
+            onChange={(e) => setSearch(e.target.value)}
+            placeholder="Filter by model, provider, tag, or license..."
+            className="w-full pl-9 pr-3 py-2 rounded-lg bg-obsidian-900 border border-obsidian-700 text-sm text-white placeholder-slate-500 focus:outline-none focus:border-emerald-500"
+          />
+        </div>
+        <select
+          value={taskFilter}
+          onChange={(e) => setTaskFilter(e.target.value)}
+          aria-label="Filter catalog by task"
+          className="px-3 py-2 rounded-lg bg-obsidian-900 border border-obsidian-700 text-sm text-slate-200"
+        >
+          <option value="any">All Tasks</option>
+          <option value="coding">Coding</option>
+          <option value="chat">Chat</option>
+          <option value="reasoning">Reasoning</option>
+          <option value="vision">Vision</option>
+          <option value="embeddings">Embeddings</option>
+        </select>
+      </div>
+
+      {hfResults.length > 0 && (
+        <div className="rounded-xl border border-sky-500/35 bg-sky-500/10 p-4 space-y-2">
+          <div className="text-xs font-mono uppercase text-sky-300">Live Hugging Face Hub Metadata</div>
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-2 text-xs">
+            {hfResults.map((item) => (
+              <div key={String(item.repo_id)} className="rounded bg-obsidian-950/70 p-2.5 border border-obsidian-700">
+                <div className="font-mono text-white">{String(item.repo_id)}</div>
+                <div className="text-slate-400 mt-0.5">
+                  License: {String(item.license)} · Downloads: {Number(item.downloads ?? 0).toLocaleString()}
+                </div>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
+
+      {/* Catalog Split: List + Download Workbench */}
+      <div className="grid grid-cols-1 xl:grid-cols-12 gap-6">
+        <div className="xl:col-span-7 space-y-3">
+          {filtered.map((entry) => {
+            const isSelected = selectedModel?.model_id === entry.model_id;
+            return (
+              <button
+                key={entry.model_id}
+                onClick={() => handleSelectModel(entry)}
+                className={`w-full text-left rounded-xl border p-4 transition ${
+                  isSelected
+                    ? "border-emerald-500/60 bg-obsidian-850"
+                    : "border-obsidian-700 bg-obsidian-900/80 hover:border-obsidian-600"
+                }`}
+              >
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <div className="text-base font-semibold text-white">{entry.name}</div>
+                    <div className="text-xs text-slate-400">
+                      {entry.provider} · {entry.parameters_b}B params · max {(entry.max_context / 1024).toFixed(0)}K ctx
+                    </div>
+                  </div>
+                  <div className="flex items-center gap-1.5">
+                    <span className="px-2 py-0.5 rounded bg-obsidian-800 border border-obsidian-700 text-[11px] font-mono text-slate-300">
+                      {entry.license_id}
+                    </span>
+                    {entry.requires_license_acceptance && (
+                      <span className="px-2 py-0.5 rounded bg-amber-500/15 border border-amber-500/35 text-[11px] font-mono text-amber-300">
+                        LICENSE GATE
+                      </span>
+                    )}
+                  </div>
+                </div>
+                <p className="text-xs text-slate-300 mt-2">{entry.description}</p>
+                <div className="flex flex-wrap gap-1.5 mt-2.5 text-[11px] font-mono text-slate-400">
+                  {entry.modalities.map((m) => (
+                    <span key={m} className="px-2 py-0.5 rounded bg-obsidian-950 border border-obsidian-700">
+                      {m}
+                    </span>
+                  ))}
+                  {entry.variants.map((v) => (
+                    <span key={v.quant} className="px-2 py-0.5 rounded bg-obsidian-950 border border-obsidian-700 text-emerald-300">
+                      {v.quant} ({v.estimated_file_gb} GiB)
+                    </span>
+                  ))}
+                </div>
+              </button>
+            );
+          })}
+        </div>
+
+        <div className="xl:col-span-5 space-y-4">
+          {selectedModel && (
+            <div className="rounded-xl border border-obsidian-700 bg-obsidian-900/90 p-5 space-y-4">
+              <div>
+                <div className="text-xs font-mono uppercase tracking-wider text-emerald-400">
+                  Explicit Download &amp; Quantization Workflow
+                </div>
+                <h2 className="text-lg font-semibold text-white mt-1">{selectedModel.name}</h2>
+                <a
+                  href={selectedModel.source_url}
+                  target="_blank"
+                  rel="noreferrer"
+                  className="text-xs text-sky-400 hover:underline font-mono"
+                >
+                  {selectedModel.source_repo}
+                </a>
+              </div>
+
+              <div className="space-y-2">
+                <label className="block text-xs font-mono text-slate-400">Verified Quantization Option</label>
+                <div className="space-y-2">
+                  {selectedModel.variants.map((v) => (
+                    <label
+                      key={v.quant}
+                      className={`flex items-start gap-2.5 rounded-lg border p-3 cursor-pointer transition ${
+                        selectedQuant === v.quant
+                          ? "border-emerald-500/60 bg-emerald-500/10"
+                          : "border-obsidian-700 bg-obsidian-950/60"
+                      }`}
+                    >
+                      <input
+                        type="radio"
+                        name="quant-choice"
+                        checked={selectedQuant === v.quant}
+                        onChange={() => {
+                          setSelectedQuant(v.quant);
+                          if (!v.supported_runtimes.includes(selectedRuntime)) {
+                            setSelectedRuntime(v.supported_runtimes[0] ?? "simulated");
+                          }
+                        }}
+                        className="mt-1"
+                      />
+                      <div className="text-xs space-y-0.5">
+                        <div className="font-mono font-semibold text-white">
+                          {v.quant} · {v.estimated_file_gb} GiB · {v.format.toUpperCase()}
+                        </div>
+                        <div className="text-slate-300">{v.quality_note}</div>
+                        <div className="text-slate-400">
+                          {v.speed_note} · Runtimes: {v.supported_runtimes.join(", ")}
+                        </div>
+                      </div>
+                    </label>
+                  ))}
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-xs font-mono text-slate-400 mb-1">Target Runtime</label>
+                  <select
+                    value={selectedRuntime}
+                    onChange={(e) => setSelectedRuntime(e.target.value)}
+                    aria-label="Target Runtime"
+                    className="w-full px-3 py-2 rounded-lg bg-obsidian-950 border border-obsidian-700 text-xs font-mono text-white"
+                  >
+                    {(activeVariant?.supported_runtimes ?? ["simulated"]).map((rt) => (
+                      <option key={rt} value={rt}>
+                        {rt}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+                <div>
+                  <label className="block text-xs font-mono text-slate-400 mb-1">Explicit Storage Path</label>
+                  <input
+                    type="text"
+                    value={destDir}
+                    onChange={(e) => setDestDir(e.target.value)}
+                    aria-label="Explicit Storage Path"
+                    className="w-full px-3 py-2 rounded-lg bg-obsidian-950 border border-obsidian-700 text-xs font-mono text-white"
+                  />
+                </div>
+              </div>
+
+              {/* License Inspection & Enforcement */}
+              <div className="rounded-lg border border-obsidian-700 bg-obsidian-950 p-3 space-y-2 text-xs">
+                <div className="flex items-center justify-between">
+                  <span className="font-semibold text-slate-200 flex items-center gap-1.5">
+                    <ShieldAlert className="w-3.5 h-3.5 text-amber-400" />
+                    License: {selectedModel.license_name}
+                  </span>
+                  <a
+                    href={selectedModel.license_url}
+                    target="_blank"
+                    rel="noreferrer"
+                    className="text-sky-400 hover:underline"
+                  >
+                    Read license
+                  </a>
+                </div>
+                {selectedModel.requires_license_acceptance && (
+                  <label className="flex items-center gap-2 text-amber-200 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={licenseAccepted}
+                      onChange={(e) => setLicenseAccepted(e.target.checked)}
+                    />
+                    <span>I accept the {selectedModel.license_id} model license terms</span>
+                  </label>
+                )}
+              </div>
+
+              <label className="flex items-center gap-2 text-xs text-slate-300 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={simulateDownload}
+                  onChange={(e) => setSimulateDownload(e.target.checked)}
+                />
+                <span>Run simulated manifest download (tests chunked SHA-256 verification without GB transfer)</span>
+              </label>
+
+              <button
+                onClick={handleStartDownload}
+                className="w-full inline-flex items-center justify-center gap-2 px-4 py-2.5 rounded-lg bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-semibold text-sm transition"
+              >
+                <Download className="w-4 h-4" />
+                Download {activeVariant?.quant} ({simulateDownload ? "Simulated" : `${activeVariant?.estimated_file_gb} GiB`})
+              </button>
+            </div>
+          )}
+
+          {/* Download Queue */}
+          <div className="rounded-xl border border-obsidian-700 bg-obsidian-900/90 p-4 space-y-3">
+            <h3 className="text-sm font-semibold text-white">Download &amp; Integrity Queue</h3>
+            {downloads.length === 0 ? (
+              <p className="text-xs text-slate-400">No download jobs yet. Models are never downloaded automatically.</p>
+            ) : (
+              <div className="space-y-2.5">
+                {downloads.map((job) => (
+                  <div key={job.job_id} className="rounded-lg border border-obsidian-700 bg-obsidian-950/80 p-3 space-y-2">
+                    <div className="flex items-center justify-between gap-2 text-xs">
+                      <span className="font-mono text-white truncate">
+                        {job.model_id} · {job.quant}
+                      </span>
+                      <span className="font-mono uppercase text-slate-300">{job.status}</span>
+                    </div>
+                    <div className="h-1.5 w-full bg-obsidian-800 rounded-full overflow-hidden">
+                      <div
+                        className={`h-full transition-all ${
+                          job.status === "cancelled" || job.status === "failed" ? "bg-rose-400" : "bg-emerald-400"
+                        }`}
+                        style={{ width: `${job.progress_pct}%` }}
+                      />
+                    </div>
+                    <div className="flex items-center justify-between text-[11px] font-mono text-slate-400">
+                      <span>{job.progress_pct}% · {job.is_simulated ? "SIMULATED" : "REAL"}</span>
+                      <div className="flex items-center gap-2">
+                        {job.integrity_verified && (
+                          <span className="text-emerald-300 inline-flex items-center gap-1">
+                            <CheckCircle2 className="w-3 h-3" /> SHA-256 OK
+                          </span>
+                        )}
+                        {(job.status === "downloading" || job.status === "queued") && (
+                          <button
+                            onClick={() => handleCancel(job.job_id)}
+                            className="text-rose-300 hover:text-rose-200 inline-flex items-center gap-1"
+                          >
+                            <XCircle className="w-3 h-3" /> Cancel
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                    {job.error && <p className="text-[11px] text-rose-300">{job.error}</p>}
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}
