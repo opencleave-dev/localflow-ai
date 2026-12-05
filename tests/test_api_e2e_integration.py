@@ -103,3 +103,48 @@ def test_full_acceptance_journey_via_http_api(tmp_path: Path) -> None:
         assert openapi.status_code == 200
         assert "/v1/chat/completions" in openapi.json()["paths"]
         assert client.get("/api/v1/catalog/nonexistent-model").status_code == 404
+
+        # 7. Benchmark get/delete CRUD & export order check
+        run_id = bench.json()["run_id"]
+        assert client.get(f"/api/v1/benchmarks/{run_id}").status_code == 200
+        assert client.get("/api/v1/benchmarks/export?format=csv").status_code == 200
+        assert client.delete(f"/api/v1/benchmarks/{run_id}").status_code == 204
+        assert client.get(f"/api/v1/benchmarks/{run_id}").status_code == 404
+
+        # 8. Gateway strict input validation, direct discovered-model matching, & multi-chunk SSE
+        bad_json = client.post(
+            "/v1/chat/completions",
+            content="{not-json",
+            headers={"Content-Type": "application/json"},
+        )
+        assert bad_json.status_code == 400
+
+        bad_task = client.post(
+            "/v1/chat/completions",
+            json={"model": "auto", "task": "invalid_task", "messages": [{"role": "user", "content": "hi"}]},
+        )
+        assert bad_task.status_code == 422
+
+        direct_model = client.post(
+            "/v1/chat/completions",
+            json={
+                "model": "phi-4-mini-3.8b-q4_k_m",
+                "messages": [{"role": "user", "content": "hello"}],
+            },
+        )
+        assert direct_model.status_code == 200
+        assert direct_model.headers["X-LocalFlow-Rule"] == "explicit"
+        assert direct_model.headers["X-LocalFlow-Fallback"] == "false"
+
+        sse = client.post(
+            "/v1/chat/completions",
+            json={
+                "model": "phi-4-mini-3.8b-q4_k_m",
+                "stream": True,
+                "messages": [{"role": "user", "content": "Write binary_search"}],
+            },
+        )
+        assert sse.status_code == 200
+        chunks = [line for line in sse.text.splitlines() if line.startswith("data: ")]
+        assert len(chunks) >= 4
+        assert chunks[-1] == "data: [DONE]"

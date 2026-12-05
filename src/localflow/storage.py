@@ -236,6 +236,19 @@ class LocalFlowStore:
                 ).fetchall()
         return [BenchmarkRun.model_validate_json(row["payload_json"]) for row in rows]
 
+    def get_benchmark_run(self, run_id: str) -> BenchmarkRun | None:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT payload_json FROM benchmark_runs WHERE run_id = ?",
+                (run_id,),
+            ).fetchone()
+        return BenchmarkRun.model_validate_json(row["payload_json"]) if row else None
+
+    def delete_benchmark_run(self, run_id: str) -> bool:
+        with self._connect() as conn:
+            cursor = conn.execute("DELETE FROM benchmark_runs WHERE run_id = ?", (run_id,))
+            return cursor.rowcount > 0
+
     def get_benchmark_runs_by_ids(self, run_ids: list[str]) -> list[BenchmarkRun]:
         if not run_ids:
             return []

@@ -1,5 +1,5 @@
-import { useState } from "react";
-import { AlertTriangle, BarChart3, Download, Play } from "lucide-react";
+import { Fragment, useEffect, useState } from "react";
+import { AlertTriangle, BarChart3, ChevronDown, ChevronUp, Download, Play, Trash2 } from "lucide-react";
 import { api } from "../api";
 import type {
   BenchmarkComparison,
@@ -38,6 +38,23 @@ export function BenchmarkLabView({
   const [running, setRunning] = useState(false);
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
   const [comparison, setComparison] = useState<BenchmarkComparison | null>(null);
+  const [expandedRunId, setExpandedRunId] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!preset) return;
+    setRuntimeId(preset.runtimeId);
+    setModelId(preset.modelId);
+    setQuant(preset.quant);
+  }, [preset]);
+
+  const suggestedModels = Array.from(
+    new Set([
+      ...onlineRuntimes.flatMap((rt) => rt.models.map((m) => m.id)),
+      "qwen2.5-coder:7b-q4_k_m",
+      "phi-4-mini-3.8b-q4_k_m",
+      "llama-3.1-8b-instruct-q4_k_m",
+    ])
+  );
 
   const selectedRuntime = runtimes.find((r) => r.runtime_id === runtimeId);
 
@@ -137,11 +154,17 @@ export function BenchmarkLabView({
             <label className="block text-xs font-mono text-slate-400 mb-1">Model Identifier</label>
             <input
               type="text"
+              list="benchmark-model-suggestions"
               value={modelId}
               onChange={(e) => setModelId(e.target.value)}
               aria-label="Benchmark Model"
               className="w-full px-3 py-2 rounded-lg bg-obsidian-950 border border-obsidian-700 text-xs font-mono text-white"
             />
+            <datalist id="benchmark-model-suggestions">
+              {suggestedModels.map((m) => (
+                <option key={m} value={m} />
+              ))}
+            </datalist>
           </div>
 
           <div>
@@ -341,34 +364,83 @@ export function BenchmarkLabView({
                   <th className="py-2 pr-3">TTFT</th>
                   <th className="py-2 pr-3">TPS</th>
                   <th className="py-2 pr-3">Quality</th>
-                  <th className="py-2">Profile</th>
+                  <th className="py-2 pr-3">Profile</th>
+                  <th className="py-2 text-right">Actions</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-obsidian-800 font-mono tabular-nums">
-                {runs.map((run) => (
-                  <tr key={run.run_id} className="hover:bg-obsidian-850/60">
-                    <td className="py-2.5 pr-2">
-                      <input
-                        type="checkbox"
-                        checked={selectedIds.includes(run.run_id)}
-                        onChange={() => toggleSelect(run.run_id)}
-                        aria-label={`Select run ${run.run_id}`}
-                      />
-                    </td>
-                    <td className="py-2.5 pr-3 text-white">
-                      {run.model_id}
-                      <span className="text-slate-500 ml-1">({run.runtime_id})</span>
-                    </td>
-                    <td className="py-2.5 pr-3">
-                      <ModeBadge isSimulated={run.run_mode === "simulated"} />
-                    </td>
-                    <td className="py-2.5 pr-3 text-slate-300">{run.suite_id}</td>
-                    <td className="py-2.5 pr-3 text-slate-200">{run.avg_ttft_ms} ms</td>
-                    <td className="py-2.5 pr-3 text-emerald-300">{run.avg_tps}</td>
-                    <td className="py-2.5 pr-3 text-slate-200">{Math.round(run.quality_score * 100)}%</td>
-                    <td className="py-2.5 text-slate-400 truncate max-w-[180px]">{run.hardware_profile_id}</td>
-                  </tr>
-                ))}
+                {runs.map((run) => {
+                  const isExpanded = expandedRunId === run.run_id;
+                  return (
+                    <Fragment key={run.run_id}>
+                      <tr className="hover:bg-obsidian-850/60">
+                        <td className="py-2.5 pr-2">
+                          <input
+                            type="checkbox"
+                            checked={selectedIds.includes(run.run_id)}
+                            onChange={() => toggleSelect(run.run_id)}
+                            aria-label={`Select run ${run.run_id}`}
+                          />
+                        </td>
+                        <td className="py-2.5 pr-3 text-white">
+                          {run.model_id}
+                          <span className="text-slate-500 ml-1">({run.runtime_id})</span>
+                        </td>
+                        <td className="py-2.5 pr-3">
+                          <ModeBadge isSimulated={run.run_mode === "simulated"} />
+                        </td>
+                        <td className="py-2.5 pr-3 text-slate-300">{run.suite_id}</td>
+                        <td className="py-2.5 pr-3 text-slate-200">{run.avg_ttft_ms} ms</td>
+                        <td className="py-2.5 pr-3 text-emerald-300">{run.avg_tps}</td>
+                        <td className="py-2.5 pr-3 text-slate-200">{Math.round(run.quality_score * 100)}%</td>
+                        <td className="py-2.5 pr-3 text-slate-400 truncate max-w-[160px]">{run.hardware_profile_id}</td>
+                        <td className="py-2.5 text-right space-x-2 whitespace-nowrap">
+                          <button
+                            onClick={() => setExpandedRunId(isExpanded ? null : run.run_id)}
+                            aria-label={`Inspect cases for ${run.run_id}`}
+                            className="inline-flex items-center gap-1 text-sky-400 hover:text-sky-300"
+                          >
+                            {isExpanded ? <ChevronUp className="w-3.5 h-3.5" /> : <ChevronDown className="w-3.5 h-3.5" />}
+                            Cases
+                          </button>
+                          <button
+                            onClick={async () => {
+                              await api.deleteBenchmark(run.run_id);
+                              setSelectedIds((prev) => prev.filter((id) => id !== run.run_id));
+                              onToast(`Deleted benchmark run ${run.run_id}.`);
+                              onRefreshRuns();
+                            }}
+                            aria-label={`Delete run ${run.run_id}`}
+                            className="inline-flex items-center text-slate-400 hover:text-rose-300"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                          </button>
+                        </td>
+                      </tr>
+                      {isExpanded && (
+                        <tr className="bg-obsidian-950/70">
+                          <td colSpan={9} className="p-3 space-y-1.5 text-[11px]">
+                            <div className="text-slate-400 uppercase">
+                              Case Rubric Breakdown ({run.cases.length} case)
+                            </div>
+                            {run.cases.map((c) => (
+                              <div
+                                key={c.case_id}
+                                className="flex flex-wrap items-center justify-between gap-2 rounded border border-obsidian-800 px-2.5 py-1.5"
+                              >
+                                <span className="text-white">{c.prompt_label}</span>
+                                <span className="text-slate-300">{c.quality_notes}</span>
+                                <span className={c.quality_passed ? "text-emerald-300" : "text-rose-300"}>
+                                  {c.prompt_tokens} in / {c.completion_tokens} out · {Math.round(c.quality_score * 100)}%
+                                </span>
+                              </div>
+                            ))}
+                          </td>
+                        </tr>
+                      )}
+                    </Fragment>
+                  );
+                })}
               </tbody>
             </table>
           </div>

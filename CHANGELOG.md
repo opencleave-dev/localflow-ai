@@ -2,6 +2,12 @@
 
 All notable changes to LocalFlow AI are documented in this file.
 
+## [0.1.1] - 2026-12-05
+
+### Improved
+- **Gateway Input & Model Matching**: Added strict `400`/`422` validation for malformed `/v1/chat/completions` payloads, exact discovered-model matching (without requiring `runtime/` prefix), `503` error audit logging, and true multi-chunk SSE streaming in `SimulatedRuntimeAdapter`.
+- **Benchmark Lab & Hardware Inspector**: Added `GET`/`DELETE /api/v1/benchmarks/{run_id}`, expandable per-case rubric breakdowns and run deletion in the UI, quick-pick model suggestions, live 5-second Overview telemetry polling, detected host binary display, and Bearer token input + cURL snippet toggle in the Gateway Tester.
+
 ## [0.1.0] - 2026-12-05
 
 ### Added

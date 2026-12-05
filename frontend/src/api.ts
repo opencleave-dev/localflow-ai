@@ -105,6 +105,8 @@ export const api = {
   }) => request<BenchmarkRun>("/api/v1/benchmarks/run", { method: "POST", body: JSON.stringify(body) }),
   compareBenchmarks: (runIds: string[]) =>
     request<BenchmarkComparison>(`/api/v1/benchmarks/compare?run_ids=${encodeURIComponent(runIds.join(","))}`),
+  deleteBenchmark: (runId: string) =>
+    request<void>(`/api/v1/benchmarks/${encodeURIComponent(runId)}`, { method: "DELETE" }),
 
   getTelemetry: () => request<TelemetrySnapshot>("/api/v1/telemetry"),
 

@@ -982,6 +982,31 @@ class SimulatedRuntimeAdapter(RuntimeAdapter):
             },
         }
 
+    async def stream_chat_completion(
+        self,
+        model: str,
+        messages: list[dict[str, Any]],
+        max_tokens: int = 256,
+        temperature: float = 0.0,
+    ) -> AsyncIterator[dict[str, Any]]:
+        result = await self.chat_completion(
+            model=model,
+            messages=messages,
+            max_tokens=max_tokens,
+            temperature=temperature,
+        )
+        content = str(result.get("content", ""))
+        words = content.split(" ")
+        for idx, word in enumerate(words):
+            piece = word if idx == len(words) - 1 else f"{word} "
+            await asyncio.sleep(0.005)
+            yield {
+                "delta": piece,
+                "finish_reason": None,
+                "usage": {},
+                "timings": {},
+            }
+
     async def create_embedding(self, model: str, input_text: str | list[str]) -> dict[str, Any]:
         if not self.enabled or self.failure_mode == "unavailable":
             raise RuntimeAdapterError("Simulated runtime is unavailable.")

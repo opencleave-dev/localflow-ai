@@ -128,6 +128,31 @@ export function HardwareRuntimesView({ hardware, runtimes, onRefresh }: Hardware
           )}
         </div>
 
+        {/* Detected Runtime Binaries */}
+        <div className="space-y-2">
+          <h3 className="text-xs font-mono uppercase tracking-wider text-slate-400">
+            Detected Host Runtime Binaries
+          </h3>
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-2.5 text-xs font-mono">
+            {Object.entries(hardware.runtime_binaries).map(([bin, binPath]) => (
+              <div
+                key={bin}
+                className="rounded-lg border border-obsidian-700 bg-obsidian-950/70 px-3 py-2 space-y-0.5"
+              >
+                <div className="flex items-center justify-between">
+                  <span className="text-slate-300">{bin}</span>
+                  <span className={binPath ? "text-emerald-300" : "text-slate-500"}>
+                    {binPath ? "FOUND" : "MISSING"}
+                  </span>
+                </div>
+                <div className="text-[11px] text-slate-400 truncate" title={binPath ?? "Not found on PATH"}>
+                  {binPath ?? "Not found on PATH"}
+                </div>
+              </div>
+            ))}
+          </div>
+        </div>
+
         {/* Companion CLI snippet */}
         <div className="rounded-lg border border-obsidian-700 bg-obsidian-950 p-3 flex items-center justify-between gap-3">
           <div className="flex items-center gap-2 text-xs font-mono text-slate-300 overflow-x-auto">

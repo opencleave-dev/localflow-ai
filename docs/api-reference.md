@@ -42,6 +42,8 @@ Interactive OpenAPI docs: `http://127.0.0.1:8787/docs`
 | `POST` | `/api/v1/benchmarks/run` | Execute reproducible benchmark suite and store metrics in SQLite |
 | `GET` | `/api/v1/benchmarks/compare` | Side-by-side comparison (`?run_ids=id1,id2`) with mixed-mode warning if real+simulated |
 | `GET` | `/api/v1/benchmarks/export` | Export benchmark runs as `json` or `csv` (`?format=json|csv`) |
+| `GET` | `/api/v1/benchmarks/{run_id}` | Fetch a single benchmark run with per-case rubric breakdown |
+| `DELETE` | `/api/v1/benchmarks/{run_id}` | Delete a stored benchmark run from SQLite |
 
 ## 5. Telemetry, Routing & OpenAI-Compatible Gateway
 

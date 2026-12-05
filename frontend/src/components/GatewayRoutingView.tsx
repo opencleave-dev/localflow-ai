@@ -47,6 +47,8 @@ export function GatewayRoutingView({
   const [createdToken, setCreatedToken] = useState<string | null>(null);
 
   const [testPrompt, setTestPrompt] = useState("Write a Python binary_search function.");
+  const [testToken, setTestToken] = useState("");
+  const [snippetKind, setSnippetKind] = useState<"python" | "curl">("python");
   const [testReply, setTestReply] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
 
@@ -106,11 +108,12 @@ export function GatewayRoutingView({
 
   const handleTestGateway = async () => {
     try {
+      const activeToken = testToken.trim() || createdToken || undefined;
       const res = await api.testGatewayChat({
         model: "auto",
         task: explainTask,
         prompt: testPrompt,
-        token: createdToken ?? undefined,
+        token: activeToken,
       });
       setTestReply(JSON.stringify(res, null, 2));
       onToast("Gateway /v1/chat/completions responded.");
@@ -121,17 +124,23 @@ export function GatewayRoutingView({
   };
 
   const baseUrl = config?.openai_base_url ?? "http://127.0.0.1:8787/v1";
+  const effectiveToken = testToken.trim() || createdToken || "local-dev-token";
   const sdkSnippet = `from openai import OpenAI
 
 client = OpenAI(
     base_url="${baseUrl}",
-    api_key="${createdToken ?? "local-dev-token"}",
+    api_key="${effectiveToken}",
 )
 resp = client.chat.completions.create(
     model="auto",
     messages=[{"role": "user", "content": "Write a Python binary_search function."}],
 )
 print(resp.choices[0].message.content)`;
+  const curlSnippet = `curl -s ${baseUrl}/chat/completions \\
+  -H "Content-Type: application/json" \\
+  -H "Authorization: Bearer ${effectiveToken}" \\
+  -d '{"model":"auto","task":"${explainTask}","messages":[{"role":"user","content":"Write a Python binary_search function."}]}'`;
+  const displayedSnippet = snippetKind === "python" ? sdkSnippet : curlSnippet;
 
   return (
     <div className="space-y-6">
@@ -238,12 +247,22 @@ print(resp.choices[0].message.content)`;
               aria-label="Gateway test prompt"
               className="w-full px-3 py-2 rounded-lg bg-obsidian-950 border border-obsidian-700 text-xs font-mono text-white"
             />
-            <button
-              onClick={handleTestGateway}
-              className="inline-flex items-center gap-2 px-3.5 py-2 rounded-lg bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-semibold text-xs"
-            >
-              <Play className="w-3.5 h-3.5" /> Send POST /v1/chat/completions
-            </button>
+            <div className="flex flex-wrap gap-2">
+              <input
+                type="password"
+                value={testToken}
+                onChange={(e) => setTestToken(e.target.value)}
+                placeholder="Optional Bearer token (lf_...)"
+                aria-label="Optional Gateway Bearer Token"
+                className="flex-1 min-w-[180px] px-3 py-2 rounded-lg bg-obsidian-950 border border-obsidian-700 text-xs font-mono text-white"
+              />
+              <button
+                onClick={handleTestGateway}
+                className="inline-flex items-center gap-2 px-3.5 py-2 rounded-lg bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-semibold text-xs"
+              >
+                <Play className="w-3.5 h-3.5" /> Send POST /v1/chat/completions
+              </button>
+            </div>
           </div>
 
           {testReply && (
@@ -254,10 +273,28 @@ print(resp.choices[0].message.content)`;
 
           <div className="space-y-1.5">
             <div className="flex items-center justify-between text-xs text-slate-400">
-              <span>Example Python OpenAI Client</span>
+              <div className="flex items-center gap-2">
+                <span>Client Example:</span>
+                <button
+                  onClick={() => setSnippetKind("python")}
+                  className={`px-2 py-0.5 rounded font-mono ${
+                    snippetKind === "python" ? "bg-obsidian-800 text-white" : "text-slate-400"
+                  }`}
+                >
+                  Python SDK
+                </button>
+                <button
+                  onClick={() => setSnippetKind("curl")}
+                  className={`px-2 py-0.5 rounded font-mono ${
+                    snippetKind === "curl" ? "bg-obsidian-800 text-white" : "text-slate-400"
+                  }`}
+                >
+                  cURL
+                </button>
+              </div>
               <button
                 onClick={() => {
-                  navigator.clipboard?.writeText(sdkSnippet);
+                  navigator.clipboard?.writeText(displayedSnippet);
                   setCopied(true);
                   setTimeout(() => setCopied(false), 1500);
                 }}
@@ -268,7 +305,7 @@ print(resp.choices[0].message.content)`;
               </button>
             </div>
             <pre className="rounded-lg border border-obsidian-700 bg-obsidian-950 p-3 text-[11px] font-mono text-slate-300 overflow-x-auto">
-              {sdkSnippet}
+              {displayedSnippet}
             </pre>
           </div>
         </div>

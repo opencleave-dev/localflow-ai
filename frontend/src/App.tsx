@@ -145,6 +145,19 @@ export function App() {
     return () => window.clearInterval(timer);
   }, [downloads]);
 
+  // Refresh live telemetry periodically while viewing Cockpit Overview
+  useEffect(() => {
+    if (activeTab !== "overview" || loading || error) return;
+    const timer = window.setInterval(async () => {
+      try {
+        setTelemetry(await api.getTelemetry());
+      } catch {
+        // ignore transient poll hiccups; explicit refresh handles error display
+      }
+    }, 5000);
+    return () => window.clearInterval(timer);
+  }, [activeTab, loading, error]);
+
   // Keyboard shortcuts 1..7 when not typing in an input
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {

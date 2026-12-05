@@ -17,6 +17,7 @@ from fastapi import Depends, FastAPI, Header, HTTPException, Request, Response, 
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, PlainTextResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
+from pydantic import ValidationError
 
 from localflow import __version__
 from localflow.adapters import (
@@ -391,6 +392,26 @@ def create_app(
             headers={"Content-Disposition": 'attachment; filename="localflow-benchmarks.json"'},
         )
 
+    @app.get("/api/v1/benchmarks/{run_id}", response_model=BenchmarkRun)
+    def get_benchmark(
+        run_id: str,
+        app_state: AppState = Depends(get_state),
+    ) -> BenchmarkRun:
+        run = app_state.store.get_benchmark_run(run_id)
+        if not run:
+            raise HTTPException(status_code=404, detail=f"Benchmark run '{run_id}' not found.")
+        return run
+
+    @app.delete("/api/v1/benchmarks/{run_id}", status_code=204)
+    def delete_benchmark(
+        run_id: str,
+        app_state: AppState = Depends(get_state),
+    ) -> Response:
+        ok = app_state.store.delete_benchmark_run(run_id)
+        if not ok:
+            raise HTTPException(status_code=404, detail=f"Benchmark run '{run_id}' not found.")
+        return Response(status_code=204)
+
     # --- Telemetry Monitoring ---
     @app.get("/api/v1/telemetry", response_model=TelemetrySnapshot)
     async def get_telemetry(app_state: AppState = Depends(get_state)) -> TelemetrySnapshot:
@@ -531,7 +552,12 @@ def create_app(
     ) -> Any:
         app_state.record_gateway_hit()
         t0 = time.perf_counter()
-        payload = await request.json()
+        try:
+            payload = await request.json()
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail="Request body must be valid JSON.") from exc
+        if not isinstance(payload, dict):
+            raise HTTPException(status_code=400, detail="JSON body must be an object.")
         messages = payload.get("messages")
         if not isinstance(messages, list) or not messages:
             raise HTTPException(status_code=400, detail="'messages' must be a non-empty array.")
@@ -539,38 +565,59 @@ def create_app(
         requested_model = str(payload.get("model") or "auto")
         task = str(payload.get("task") or "coding")
         modality = str(payload.get("modality") or "text")
-        context_tokens = int(payload.get("context_tokens") or 4096)
+        try:
+            context_tokens = int(payload.get("context_tokens") or 4096)
+            max_tokens = int(payload.get("max_tokens") or 256)
+            temperature = float(payload.get("temperature") or 0.0)
+        except (TypeError, ValueError) as exc:
+            raise HTTPException(status_code=400, detail="Invalid numeric parameter in request.") from exc
+        if max_tokens < 1 or max_tokens > 32768 or context_tokens < 1:
+            raise HTTPException(status_code=400, detail="'max_tokens' and 'context_tokens' must be positive.")
+
         latency_pref = str(payload.get("latency_preference") or "balanced")
         privacy_mode = str(payload.get("privacy_mode") or "strict_local")
-        max_tokens = int(payload.get("max_tokens") or 256)
-        temperature = float(payload.get("temperature") or 0.0)
         stream = bool(payload.get("stream") or False)
 
         runtimes = await app_state.registry.probe_all()
         rules = app_state.store.list_routing_rules()
 
-        explain = evaluate_routes(
-            req=RouteExplainRequest(
+        try:
+            explain_req = RouteExplainRequest(
                 task=task,  # type: ignore[arg-type]
                 modality=modality,  # type: ignore[arg-type]
                 context_tokens=context_tokens,
                 latency_preference=latency_pref,  # type: ignore[arg-type]
                 privacy_mode=privacy_mode,  # type: ignore[arg-type]
                 requested_model=None if requested_model == "auto" else requested_model,
-            ),
+            )
+        except ValidationError as exc:
+            raise HTTPException(status_code=422, detail=exc.errors()) from exc
+
+        explain = evaluate_routes(
+            req=explain_req,
             rules=rules,
             runtimes=runtimes,
             allow_cloud_providers=app_state.settings.allow_cloud_providers,
         )
 
-        # Allow explicit runtime prefix override such as "ollama/qwen2.5-coder:7b" or direct discovered model
+        # Allow explicit runtime prefix ("ollama/qwen2.5-coder:7b") OR exact discovered model id
         selected_runtime = explain.selected_runtime
         selected_model = explain.selected_model
-        if requested_model != "auto" and "/" in requested_model:
-            explicit_rt, explicit_model = requested_model.split("/", 1)
-            if app_state.registry.get(explicit_rt):
-                selected_runtime = explicit_rt
-                selected_model = explicit_model
+        explicit_match = False
+        if requested_model != "auto":
+            if "/" in requested_model:
+                explicit_rt, explicit_model = requested_model.split("/", 1)
+                if app_state.registry.get(explicit_rt):
+                    selected_runtime = explicit_rt
+                    selected_model = explicit_model
+                    explicit_match = True
+            else:
+                for rt in runtimes:
+                    if rt.status == "online" and any(m.id == requested_model for m in rt.models):
+                        selected_runtime = rt.runtime_id
+                        selected_model = requested_model
+                        explicit_match = True
+                        break
 
         if not selected_runtime or not selected_model:
             app_state.store.record_gateway_log(
@@ -597,10 +644,12 @@ def create_app(
 
         run_mode = "simulated" if adapter.is_simulated else "real"
         headers = {
-            "X-LocalFlow-Rule": explain.selected_rule_id or "explicit",
+            "X-LocalFlow-Rule": "explicit" if explicit_match else (explain.selected_rule_id or "explicit"),
             "X-LocalFlow-Runtime": adapter.runtime_id,
             "X-LocalFlow-Mode": run_mode,
-            "X-LocalFlow-Fallback": "true" if explain.used_fallback else "false",
+            "X-LocalFlow-Fallback": "false"
+            if explicit_match
+            else ("true" if explain.used_fallback else "false"),
         }
 
         if stream:
@@ -684,6 +733,19 @@ def create_app(
                 temperature=temperature,
             )
         except RuntimeAdapterError as exc:
+            app_state.store.record_gateway_log(
+                GatewayLogEntry(
+                    log_id=f"gw_{uuid4().hex[:10]}",
+                    timestamp=datetime.now(UTC),
+                    endpoint="/v1/chat/completions",
+                    rule_id=headers["X-LocalFlow-Rule"],
+                    runtime_id=adapter.runtime_id,
+                    model_id=selected_model,
+                    run_mode=run_mode,  # type: ignore[arg-type]
+                    status_code=503,
+                    latency_ms=round((time.perf_counter() - t0) * 1000, 2),
+                )
+            )
             raise HTTPException(status_code=503, detail=str(exc)) from exc
 
         for k, v in headers.items():
