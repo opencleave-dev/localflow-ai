@@ -29,15 +29,52 @@ const mockHardware = {
   warnings: ["No discrete GPU driver detected."],
 };
 
+const mockCatalog = [
+  {
+    model_id: "llama-3.1-8b-instruct",
+    name: "Llama 3.1 8B Instruct",
+    provider: "Meta",
+    parameters_b: 8.03,
+    active_parameters_b: 8.03,
+    is_moe: false,
+    modalities: ["text"],
+    tasks: ["chat", "coding"],
+    max_context: 131072,
+    license_id: "llama3.1",
+    license_name: "Llama 3.1 Community License",
+    license_url: "https://www.llama.com/llama3_1/license/",
+    requires_license_acceptance: true,
+    source_repo: "meta-llama/Llama-3.1-8B-Instruct",
+    source_url: "https://huggingface.co/meta-llama/Llama-3.1-8B-Instruct",
+    verified_source: "curated_offline",
+    description: "Gated test model.",
+    variants: [
+      {
+        quant: "Q4_K_M",
+        format: "gguf",
+        bits_per_weight: 4.85,
+        estimated_file_gb: 4.92,
+        supported_runtimes: ["ollama", "simulated"],
+        quality_note: "Standard",
+        speed_note: "Fast",
+        sha256: null,
+        download_url: null,
+        ollama_tag: "llama3.1:8b",
+      },
+    ],
+    tags: ["llama3.1"],
+  },
+];
+
 describe("LocalFlow Cockpit UI", () => {
   beforeEach(() => {
     vi.stubGlobal(
       "fetch",
-      vi.fn(async (input: RequestInfo | URL) => {
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
         const url = String(input);
-        const json = (data: unknown) =>
+        const json = (data: unknown, status = 200) =>
           new Response(JSON.stringify(data), {
-            status: 200,
+            status,
             headers: { "Content-Type": "application/json" },
           });
         if (url.includes("/api/v1/settings")) {
@@ -54,6 +91,7 @@ describe("LocalFlow Cockpit UI", () => {
         }
         if (url.includes("/api/v1/hardware/profiles")) return json([mockHardware]);
         if (url.includes("/api/v1/hardware")) return json(mockHardware);
+        if (url.includes("/api/v1/catalog")) return json(mockCatalog);
         if (url.includes("/api/v1/runtimes")) {
           return json([
             {
@@ -109,6 +147,54 @@ describe("LocalFlow Cockpit UI", () => {
             openai_base_url: "http://127.0.0.1:8787/v1",
           });
         }
+        if (url.includes("/api/v1/routes/explain")) {
+          return json({
+            selected_rule_id: "rule_1",
+            selected_rule_name: "Local Coding",
+            selected_runtime: "simulated",
+            selected_model: "qwen2.5-coder:7b-q4_k_m",
+            used_fallback: true,
+            is_simulated: true,
+            blocked_reason: null,
+            steps: [
+              {
+                rule_id: "rule_1",
+                rule_name: "Local Coding",
+                matched: true,
+                reason: "Fell back to simulated.",
+                target_runtime: "simulated",
+                target_model: "qwen2.5-coder:7b-q4_k_m",
+                runtime_online: true,
+                used_fallback: true,
+              },
+            ],
+          });
+        }
+        if (url.includes("/api/v1/downloads") && init?.method === "POST") {
+          const parsed = JSON.parse(String(init.body || "{}"));
+          if (!parsed.accepted_license_id) {
+            return json({ detail: "License acceptance required." }, 422);
+          }
+          return json({
+            job_id: "dl_test",
+            model_id: parsed.model_id,
+            quant: parsed.quant,
+            runtime_id: parsed.runtime_id,
+            destination_path: ".localflow/models/test",
+            status: "completed",
+            progress_pct: 100,
+            downloaded_bytes: 65536,
+            total_bytes: 65536,
+            sha256_expected: "abc",
+            sha256_actual: "abc",
+            integrity_verified: true,
+            license_accepted: parsed.accepted_license_id,
+            is_simulated: true,
+            created_at: "2026-12-05T10:00:00Z",
+            updated_at: "2026-12-05T10:00:00Z",
+            error: null,
+          }, 201);
+        }
         if (url.includes("/api/v1/advisor/recommend")) {
           return json({
             hardware_profile_id: "host-live",
@@ -149,7 +235,7 @@ describe("LocalFlow Cockpit UI", () => {
     );
   });
 
-  it("renders cockpit overview and runs fit advisor workflow", async () => {
+  it("renders cockpit overview and executes advisor, catalog license gate, and gateway explain", async () => {
     render(<App />);
 
     await waitFor(() => {
@@ -164,6 +250,21 @@ describe("LocalFlow Cockpit UI", () => {
 
     await waitFor(() => {
       expect(screen.getByText("Phi-4 Mini Instruct (3.8B)")).toBeInTheDocument();
+    });
+
+    fireEvent.click(within(nav).getByRole("button", { name: /Catalog & Downloads/i }));
+    await waitFor(() => {
+      expect(screen.getByText("LICENSE GATE")).toBeInTheDocument();
+    });
+    fireEvent.click(screen.getByRole("button", { name: /Download Q4_K_M/i }));
+    await waitFor(() => {
+      expect(screen.getByText("License acceptance required.")).toBeInTheDocument();
+    });
+
+    fireEvent.click(within(nav).getByRole("button", { name: /Gateway & Routing/i }));
+    fireEvent.click(screen.getByRole("button", { name: /Explain Route Resolution/i }));
+    await waitFor(() => {
+      expect(screen.getByText(/FALLBACK USED/)).toBeInTheDocument();
     });
 
     fireEvent.click(within(nav).getByRole("button", { name: /Security & Matrix/i }));
