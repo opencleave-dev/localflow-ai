@@ -1,0 +1,788 @@
+"""Versioned FastAPI application and OpenAI-compatible local gateway for LocalFlow AI."""
+
+from __future__ import annotations
+
+import json
+import time
+from collections import deque
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
+from uuid import uuid4
+
+import httpx
+from fastapi import Depends, FastAPI, Header, HTTPException, Request, Response, status
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse, PlainTextResponse, StreamingResponse
+from fastapi.staticfiles import StaticFiles
+
+from localflow import __version__
+from localflow.adapters import (
+    CapabilityNotSupportedError,
+    RuntimeAdapterError,
+    RuntimeRegistry,
+)
+from localflow.advisor import recommend_models
+from localflow.benchmark import (
+    compare_benchmark_runs,
+    export_runs_to_csv,
+    list_benchmark_suites,
+    run_benchmark_suite,
+)
+from localflow.catalog import (
+    LicenseValidationError,
+    OfflineModeBlockedError,
+    fetch_huggingface_models,
+    get_catalog_entry,
+    search_offline_catalog,
+)
+from localflow.config import Settings
+from localflow.downloads import DownloadManager, DownloadValidationError
+from localflow.gateway import evaluate_routes
+from localflow.monitor import capture_telemetry
+from localflow.probe import get_profile_by_id, get_synthetic_profiles, probe_host
+from localflow.schemas import (
+    BenchmarkComparison,
+    BenchmarkRun,
+    BenchmarkRunRequest,
+    BenchmarkSuiteInfo,
+    DownloadJob,
+    DownloadRequest,
+    FitRequest,
+    FitResponse,
+    GatewayConfigPublic,
+    GatewayLogEntry,
+    GatewayTokenCreate,
+    GatewayTokenCreated,
+    GatewayTokenPublic,
+    HardwareProfile,
+    ModelCatalogEntry,
+    RouteExplainRequest,
+    RouteExplainResponse,
+    RoutingRule,
+    RoutingRuleCreate,
+    RuntimeStatus,
+    SettingsUpdateRequest,
+    TelemetrySnapshot,
+)
+from localflow.storage import LocalFlowStore
+
+
+class AppState:
+    """In-memory coordinator wrapping persistent store, settings, and runtime adapters."""
+
+    def __init__(self, settings: Settings) -> None:
+        self.settings = settings
+        self.settings.ensure_directories()
+        self.store = LocalFlowStore(settings.db_path)
+        self.store.ensure_default_routing_rules()
+        if settings.bootstrap_token:
+            self.store.register_bootstrap_token(settings.bootstrap_token)
+
+        # Load persisted overrides if present
+        persisted_offline = self.store.get_setting("offline_mode")
+        if persisted_offline is not None:
+            self.settings.offline_mode = persisted_offline.lower() == "true"
+        persisted_cloud = self.store.get_setting("allow_cloud_providers")
+        if persisted_cloud is not None:
+            self.settings.allow_cloud_providers = persisted_cloud.lower() == "true"
+
+        self.active_profile_id: str = self.store.get_setting("active_profile_id") or "host-live"
+        self.require_gateway_auth_on_localhost: bool = (
+            self.store.get_setting("require_gateway_auth") == "true"
+        )
+        self.host_profile: HardwareProfile = probe_host(settings.data_dir)
+        self.store.save_hardware_snapshot(self.host_profile)
+        self.registry = RuntimeRegistry(settings, binaries=self.host_profile.runtime_binaries)
+        self.downloads = DownloadManager(
+            store=self.store,
+            default_models_dir=settings.models_dir,
+            ollama_url=settings.ollama_url,
+        )
+        self.request_timestamps: deque[float] = deque(maxlen=200)
+
+    def current_hardware(self, profile_id: str | None = None) -> HardwareProfile:
+        target = profile_id or self.active_profile_id
+        return get_profile_by_id(target, host_profile=self.host_profile)
+
+    def record_gateway_hit(self) -> None:
+        self.request_timestamps.append(time.monotonic())
+
+    def current_rps(self) -> float:
+        now = time.monotonic()
+        recent = [ts for ts in self.request_timestamps if now - ts <= 10.0]
+        return round(len(recent) / 10.0, 2)
+
+
+def create_app(
+    settings: Settings | None = None,
+    static_dir: Path | None = None,
+) -> FastAPI:
+    cfg = settings or Settings()
+    state = AppState(cfg)
+
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
+        # Refuse insecure LAN launch with zero auth tokens configured
+        if not cfg.is_loopback and cfg.lan_token_required and state.store.count_gateway_tokens() == 0:
+            raise RuntimeError(
+                "Refusing to bind outside localhost without at least one gateway auth token. "
+                "Generate one via `localflow token create` or set LOCALFLOW_BOOTSTRAP_TOKEN."
+            )
+        yield
+
+    app = FastAPI(
+        title="LocalFlow AI",
+        version=__version__,
+        description="Offline-first local model operations cockpit and OpenAI-compatible routing gateway.",
+        lifespan=lifespan,
+    )
+    app.state.localflow = state
+
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=[
+            "http://localhost:5173",
+            "http://127.0.0.1:5173",
+            "http://localhost:8787",
+            "http://127.0.0.1:8787",
+        ],
+        allow_credentials=False,
+        allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
+        allow_headers=["*"],
+    )
+
+    def get_state() -> AppState:
+        return state
+
+    def verify_gateway_auth(
+        authorization: str | None = Header(default=None),
+        app_state: AppState = Depends(get_state),
+    ) -> None:
+        must_auth = (
+            not app_state.settings.is_loopback and app_state.settings.lan_token_required
+        ) or app_state.require_gateway_auth_on_localhost
+        if not must_auth and not authorization:
+            return
+        if not authorization or not authorization.lower().startswith("bearer "):
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Missing Bearer token for LocalFlow gateway.",
+                headers={"WWW-Authenticate": "Bearer"},
+            )
+        token = authorization.split(" ", 1)[1].strip()
+        if not token or not app_state.store.verify_gateway_token(token):
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Invalid or revoked gateway Bearer token.",
+                headers={"WWW-Authenticate": "Bearer"},
+            )
+
+    @app.get("/health")
+    def health(app_state: AppState = Depends(get_state)) -> dict[str, Any]:
+        return {
+            "status": "ok",
+            "service": "localflow-ai",
+            "version": __version__,
+            "offline_mode": app_state.settings.offline_mode,
+            "bind_host": app_state.settings.host,
+        }
+
+    # --- Settings & State ---
+    @app.get("/api/v1/settings")
+    def get_settings(app_state: AppState = Depends(get_state)) -> dict[str, Any]:
+        return {
+            "offline_mode": app_state.settings.offline_mode,
+            "allow_cloud_providers": app_state.settings.allow_cloud_providers,
+            "active_profile_id": app_state.active_profile_id,
+            "require_gateway_auth_on_localhost": app_state.require_gateway_auth_on_localhost,
+            "models_dir": str(app_state.settings.models_dir.resolve()),
+            "is_loopback": app_state.settings.is_loopback,
+            "host": app_state.settings.host,
+            "port": app_state.settings.port,
+        }
+
+    @app.patch("/api/v1/settings")
+    def update_settings(
+        body: SettingsUpdateRequest,
+        app_state: AppState = Depends(get_state),
+    ) -> dict[str, Any]:
+        if body.offline_mode is not None:
+            app_state.settings.offline_mode = body.offline_mode
+            app_state.store.set_setting("offline_mode", str(body.offline_mode).lower())
+        if body.allow_cloud_providers is not None:
+            app_state.settings.allow_cloud_providers = body.allow_cloud_providers
+            app_state.store.set_setting("allow_cloud_providers", str(body.allow_cloud_providers).lower())
+        if body.active_profile_id is not None:
+            try:
+                get_profile_by_id(body.active_profile_id, host_profile=app_state.host_profile)
+            except KeyError as exc:
+                raise HTTPException(status_code=404, detail=str(exc)) from exc
+            app_state.active_profile_id = body.active_profile_id
+            app_state.store.set_setting("active_profile_id", body.active_profile_id)
+        return get_settings(app_state)
+
+    # --- Hardware Probe ---
+    @app.get("/api/v1/hardware", response_model=HardwareProfile)
+    def get_hardware(
+        profile_id: str | None = None,
+        refresh: bool = False,
+        app_state: AppState = Depends(get_state),
+    ) -> HardwareProfile:
+        if refresh:
+            app_state.host_profile = probe_host(app_state.settings.data_dir)
+            app_state.store.save_hardware_snapshot(app_state.host_profile)
+        try:
+            return app_state.current_hardware(profile_id)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @app.get("/api/v1/hardware/profiles", response_model=list[HardwareProfile])
+    def list_hardware_profiles(app_state: AppState = Depends(get_state)) -> list[HardwareProfile]:
+        return [app_state.host_profile, *get_synthetic_profiles()]
+
+    # --- Runtimes ---
+    @app.get("/api/v1/runtimes", response_model=list[RuntimeStatus])
+    async def list_runtimes(app_state: AppState = Depends(get_state)) -> list[RuntimeStatus]:
+        return await app_state.registry.probe_all()
+
+    # --- Model Catalog ---
+    @app.get("/api/v1/catalog", response_model=list[ModelCatalogEntry])
+    def query_catalog(
+        q: str | None = None,
+        task: str | None = None,
+        modality: str | None = None,
+        license_id: str | None = None,
+        runtime_id: str | None = None,
+    ) -> list[ModelCatalogEntry]:
+        return search_offline_catalog(
+            query=q, task=task, modality=modality, license_id=license_id, runtime_id=runtime_id
+        )
+
+    @app.get("/api/v1/catalog/{model_id}", response_model=ModelCatalogEntry)
+    def get_model_detail(model_id: str) -> ModelCatalogEntry:
+        entry = get_catalog_entry(model_id)
+        if not entry:
+            raise HTTPException(status_code=404, detail=f"Model '{model_id}' not found in catalog.")
+        return entry
+
+    @app.get("/api/v1/catalog/live/huggingface")
+    async def lookup_huggingface(
+        q: str = "qwen2.5",
+        limit: int = 8,
+        app_state: AppState = Depends(get_state),
+    ) -> dict[str, Any]:
+        try:
+            items = await fetch_huggingface_models(
+                query=q,
+                offline_mode=app_state.settings.offline_mode,
+                limit=limit,
+            )
+            return {"source": "huggingface_api", "items": items}
+        except OfflineModeBlockedError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+        except httpx.HTTPError as exc:
+            raise HTTPException(
+                status_code=502,
+                detail=f"Failed to query Hugging Face Hub API: {exc}",
+            ) from exc
+
+    # --- Fit Advisor ---
+    @app.post("/api/v1/advisor/recommend", response_model=FitResponse)
+    def advise_fit(
+        body: FitRequest,
+        app_state: AppState = Depends(get_state),
+    ) -> FitResponse:
+        try:
+            hardware = app_state.current_hardware(body.profile_id)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        return recommend_models(hardware=hardware, req=body)
+
+    # --- Downloads ---
+    @app.get("/api/v1/downloads", response_model=list[DownloadJob])
+    def list_downloads(app_state: AppState = Depends(get_state)) -> list[DownloadJob]:
+        return app_state.store.list_download_jobs()
+
+    @app.post("/api/v1/downloads", response_model=DownloadJob, status_code=201)
+    async def create_download(
+        body: DownloadRequest,
+        app_state: AppState = Depends(get_state),
+    ) -> DownloadJob:
+        try:
+            return await app_state.downloads.start_download(
+                req=body,
+                offline_mode=app_state.settings.offline_mode,
+            )
+        except OfflineModeBlockedError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+        except LicenseValidationError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        except DownloadValidationError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/v1/downloads/{job_id}/cancel", response_model=DownloadJob)
+    async def cancel_download(
+        job_id: str,
+        app_state: AppState = Depends(get_state),
+    ) -> DownloadJob:
+        job = await app_state.downloads.cancel_job(job_id)
+        if not job:
+            raise HTTPException(status_code=404, detail=f"Download job '{job_id}' not found.")
+        return job
+
+    # --- Benchmark Lab ---
+    @app.get("/api/v1/benchmarks/suites", response_model=list[BenchmarkSuiteInfo])
+    def get_suites() -> list[BenchmarkSuiteInfo]:
+        return list_benchmark_suites()
+
+    @app.get("/api/v1/benchmarks", response_model=list[BenchmarkRun])
+    def list_benchmarks(
+        run_mode: str | None = None,
+        app_state: AppState = Depends(get_state),
+    ) -> list[BenchmarkRun]:
+        return app_state.store.list_benchmark_runs(run_mode=run_mode)
+
+    @app.post("/api/v1/benchmarks/run", response_model=BenchmarkRun, status_code=201)
+    async def execute_benchmark(
+        body: BenchmarkRunRequest,
+        app_state: AppState = Depends(get_state),
+    ) -> BenchmarkRun:
+        adapter = app_state.registry.get(body.runtime_id)
+        if not adapter:
+            raise HTTPException(status_code=404, detail=f"Unknown runtime '{body.runtime_id}'.")
+        try:
+            hardware = app_state.current_hardware(body.hardware_profile_id)
+            run = await run_benchmark_suite(adapter=adapter, req=body, hardware=hardware)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except RuntimeAdapterError as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
+        app_state.store.save_benchmark_run(run)
+        return run
+
+    @app.get("/api/v1/benchmarks/compare", response_model=BenchmarkComparison)
+    def compare_benchmarks(
+        run_ids: str,
+        app_state: AppState = Depends(get_state),
+    ) -> BenchmarkComparison:
+        ids = [rid.strip() for rid in run_ids.split(",") if rid.strip()]
+        runs = app_state.store.get_benchmark_runs_by_ids(ids)
+        return compare_benchmark_runs(runs)
+
+    @app.get("/api/v1/benchmarks/export")
+    def export_benchmarks(
+        format: str = "json",  # noqa: A002
+        run_mode: str | None = None,
+        app_state: AppState = Depends(get_state),
+    ) -> Response:
+        runs = app_state.store.list_benchmark_runs(run_mode=run_mode, limit=200)
+        if format == "csv":
+            return PlainTextResponse(
+                content=export_runs_to_csv(runs),
+                media_type="text/csv",
+                headers={"Content-Disposition": 'attachment; filename="localflow-benchmarks.csv"'},
+            )
+        return Response(
+            content=json.dumps([r.model_dump(mode="json") for r in runs], indent=2),
+            media_type="application/json",
+            headers={"Content-Disposition": 'attachment; filename="localflow-benchmarks.json"'},
+        )
+
+    # --- Telemetry Monitoring ---
+    @app.get("/api/v1/telemetry", response_model=TelemetrySnapshot)
+    async def get_telemetry(app_state: AppState = Depends(get_state)) -> TelemetrySnapshot:
+        runtimes = await app_state.registry.probe_all()
+        hardware = app_state.current_hardware()
+        return capture_telemetry(
+            hardware=hardware,
+            runtimes=runtimes,
+            data_dir=app_state.settings.data_dir,
+            gateway_rps=app_state.current_rps(),
+        )
+
+    # --- Routing & Gateway Management ---
+    @app.get("/api/v1/routes", response_model=list[RoutingRule])
+    def list_routes(app_state: AppState = Depends(get_state)) -> list[RoutingRule]:
+        return app_state.store.list_routing_rules()
+
+    @app.post("/api/v1/routes", response_model=RoutingRule, status_code=201)
+    def create_route(
+        body: RoutingRuleCreate,
+        app_state: AppState = Depends(get_state),
+    ) -> RoutingRule:
+        if body.privacy_mode == "cloud_optional" and not app_state.settings.allow_cloud_providers:
+            raise HTTPException(
+                status_code=403,
+                detail="Cloud routes cannot be created while allow_cloud_providers=false.",
+            )
+        return app_state.store.create_routing_rule(body)
+
+    @app.patch("/api/v1/routes/{rule_id}")
+    def toggle_route(
+        rule_id: str,
+        enabled: bool,
+        app_state: AppState = Depends(get_state),
+    ) -> dict[str, Any]:
+        ok = app_state.store.update_routing_rule_enabled(rule_id, enabled)
+        if not ok:
+            raise HTTPException(status_code=404, detail=f"Routing rule '{rule_id}' not found.")
+        return {"rule_id": rule_id, "enabled": enabled}
+
+    @app.delete("/api/v1/routes/{rule_id}", status_code=204)
+    def delete_route(rule_id: str, app_state: AppState = Depends(get_state)) -> Response:
+        ok = app_state.store.delete_routing_rule(rule_id)
+        if not ok:
+            raise HTTPException(status_code=404, detail=f"Routing rule '{rule_id}' not found.")
+        return Response(status_code=204)
+
+    @app.post("/api/v1/routes/explain", response_model=RouteExplainResponse)
+    async def explain_route(
+        body: RouteExplainRequest,
+        app_state: AppState = Depends(get_state),
+    ) -> RouteExplainResponse:
+        rules = app_state.store.list_routing_rules()
+        runtimes = await app_state.registry.probe_all()
+        return evaluate_routes(
+            req=body,
+            rules=rules,
+            runtimes=runtimes,
+            allow_cloud_providers=app_state.settings.allow_cloud_providers,
+        )
+
+    @app.get("/api/v1/gateway/config", response_model=GatewayConfigPublic)
+    def get_gateway_config(app_state: AppState = Depends(get_state)) -> GatewayConfigPublic:
+        return GatewayConfigPublic(
+            bind_host=app_state.settings.host,
+            port=app_state.settings.port,
+            is_loopback=app_state.settings.is_loopback,
+            lan_token_required=app_state.settings.lan_token_required,
+            auth_token_count=app_state.store.count_gateway_tokens(),
+            offline_mode=app_state.settings.offline_mode,
+            allow_cloud_providers=app_state.settings.allow_cloud_providers,
+            openai_base_url=f"http://{app_state.settings.host}:{app_state.settings.port}/v1",
+        )
+
+    @app.post("/api/v1/gateway/auth-policy")
+    def update_gateway_auth_policy(
+        require_auth_on_localhost: bool,
+        app_state: AppState = Depends(get_state),
+    ) -> dict[str, bool]:
+        if require_auth_on_localhost and app_state.store.count_gateway_tokens() == 0:
+            raise HTTPException(
+                status_code=400,
+                detail="Create at least one gateway token before enabling localhost auth enforcement.",
+            )
+        app_state.require_gateway_auth_on_localhost = require_auth_on_localhost
+        app_state.store.set_setting("require_gateway_auth", "true" if require_auth_on_localhost else "false")
+        return {"require_auth_on_localhost": require_auth_on_localhost}
+
+    @app.get("/api/v1/gateway/tokens", response_model=list[GatewayTokenPublic])
+    def list_tokens(app_state: AppState = Depends(get_state)) -> list[GatewayTokenPublic]:
+        return app_state.store.list_gateway_tokens()
+
+    @app.post("/api/v1/gateway/tokens", response_model=GatewayTokenCreated, status_code=201)
+    def create_token(
+        body: GatewayTokenCreate,
+        app_state: AppState = Depends(get_state),
+    ) -> GatewayTokenCreated:
+        return app_state.store.create_gateway_token(body.label)
+
+    @app.delete("/api/v1/gateway/tokens/{token_id}", status_code=204)
+    def revoke_token(token_id: str, app_state: AppState = Depends(get_state)) -> Response:
+        ok = app_state.store.revoke_gateway_token(token_id)
+        if not ok:
+            raise HTTPException(status_code=404, detail=f"Token '{token_id}' not found.")
+        return Response(status_code=204)
+
+    @app.get("/api/v1/gateway/logs", response_model=list[GatewayLogEntry])
+    def list_gateway_logs(app_state: AppState = Depends(get_state)) -> list[GatewayLogEntry]:
+        return app_state.store.list_gateway_logs()
+
+    # --- OpenAI-compatible Local API Gateway (/v1/*) ---
+    @app.get("/v1/models", dependencies=[Depends(verify_gateway_auth)])
+    async def openai_list_models(app_state: AppState = Depends(get_state)) -> dict[str, Any]:
+        app_state.record_gateway_hit()
+        runtimes = await app_state.registry.probe_all()
+        data: list[dict[str, Any]] = []
+        created_ts = int(datetime.now(UTC).timestamp())
+        for rt in runtimes:
+            if rt.status != "online":
+                continue
+            for model in rt.models:
+                data.append(
+                    {
+                        "id": model.id,
+                        "object": "model",
+                        "created": created_ts,
+                        "owned_by": f"localflow:{rt.runtime_id}",
+                        "localflow_simulated": rt.is_simulated,
+                    }
+                )
+        return {"object": "list", "data": data}
+
+    @app.post("/v1/chat/completions", dependencies=[Depends(verify_gateway_auth)])
+    async def openai_chat_completions(
+        request: Request,
+        response: Response,
+        app_state: AppState = Depends(get_state),
+    ) -> Any:
+        app_state.record_gateway_hit()
+        t0 = time.perf_counter()
+        payload = await request.json()
+        messages = payload.get("messages")
+        if not isinstance(messages, list) or not messages:
+            raise HTTPException(status_code=400, detail="'messages' must be a non-empty array.")
+
+        requested_model = str(payload.get("model") or "auto")
+        task = str(payload.get("task") or "coding")
+        modality = str(payload.get("modality") or "text")
+        context_tokens = int(payload.get("context_tokens") or 4096)
+        latency_pref = str(payload.get("latency_preference") or "balanced")
+        privacy_mode = str(payload.get("privacy_mode") or "strict_local")
+        max_tokens = int(payload.get("max_tokens") or 256)
+        temperature = float(payload.get("temperature") or 0.0)
+        stream = bool(payload.get("stream") or False)
+
+        runtimes = await app_state.registry.probe_all()
+        rules = app_state.store.list_routing_rules()
+
+        explain = evaluate_routes(
+            req=RouteExplainRequest(
+                task=task,  # type: ignore[arg-type]
+                modality=modality,  # type: ignore[arg-type]
+                context_tokens=context_tokens,
+                latency_preference=latency_pref,  # type: ignore[arg-type]
+                privacy_mode=privacy_mode,  # type: ignore[arg-type]
+                requested_model=None if requested_model == "auto" else requested_model,
+            ),
+            rules=rules,
+            runtimes=runtimes,
+            allow_cloud_providers=app_state.settings.allow_cloud_providers,
+        )
+
+        # Allow explicit runtime prefix override such as "ollama/qwen2.5-coder:7b" or direct discovered model
+        selected_runtime = explain.selected_runtime
+        selected_model = explain.selected_model
+        if requested_model != "auto" and "/" in requested_model:
+            explicit_rt, explicit_model = requested_model.split("/", 1)
+            if app_state.registry.get(explicit_rt):
+                selected_runtime = explicit_rt
+                selected_model = explicit_model
+
+        if not selected_runtime or not selected_model:
+            app_state.store.record_gateway_log(
+                GatewayLogEntry(
+                    log_id=f"gw_{uuid4().hex[:10]}",
+                    timestamp=datetime.now(UTC),
+                    endpoint="/v1/chat/completions",
+                    rule_id=explain.selected_rule_id,
+                    runtime_id=None,
+                    model_id=requested_model,
+                    run_mode="blocked",
+                    status_code=503,
+                    latency_ms=round((time.perf_counter() - t0) * 1000, 2),
+                )
+            )
+            raise HTTPException(
+                status_code=503,
+                detail=explain.blocked_reason or "No online runtime matches routing rules.",
+            )
+
+        adapter = app_state.registry.get(selected_runtime)
+        if not adapter:
+            raise HTTPException(status_code=404, detail=f"Runtime '{selected_runtime}' not found.")
+
+        run_mode = "simulated" if adapter.is_simulated else "real"
+        headers = {
+            "X-LocalFlow-Rule": explain.selected_rule_id or "explicit",
+            "X-LocalFlow-Runtime": adapter.runtime_id,
+            "X-LocalFlow-Mode": run_mode,
+            "X-LocalFlow-Fallback": "true" if explain.used_fallback else "false",
+        }
+
+        if stream:
+            completion_id = f"chatcmpl-{uuid4().hex[:16]}"
+            created_ts = int(datetime.now(UTC).timestamp())
+
+            async def event_stream() -> AsyncIterator[str]:
+                first_chunk = {
+                    "id": completion_id,
+                    "object": "chat.completion.chunk",
+                    "created": created_ts,
+                    "model": selected_model,
+                    "choices": [
+                        {
+                            "index": 0,
+                            "delta": {"role": "assistant", "content": ""},
+                            "logprobs": None,
+                            "finish_reason": None,
+                        }
+                    ],
+                }
+                yield f"data: {json.dumps(first_chunk)}\n\n"
+                async for part in adapter.stream_chat_completion(
+                    model=selected_model,
+                    messages=messages,
+                    max_tokens=max_tokens,
+                    temperature=temperature,
+                ):
+                    delta_chunk = {
+                        "id": completion_id,
+                        "object": "chat.completion.chunk",
+                        "created": created_ts,
+                        "model": selected_model,
+                        "choices": [
+                            {
+                                "index": 0,
+                                "delta": {"content": part.get("delta", "")},
+                                "logprobs": None,
+                                "finish_reason": None,
+                            }
+                        ],
+                    }
+                    yield f"data: {json.dumps(delta_chunk)}\n\n"
+                end_chunk = {
+                    "id": completion_id,
+                    "object": "chat.completion.chunk",
+                    "created": created_ts,
+                    "model": selected_model,
+                    "choices": [
+                        {
+                            "index": 0,
+                            "delta": {},
+                            "logprobs": None,
+                            "finish_reason": "stop",
+                        }
+                    ],
+                }
+                yield f"data: {json.dumps(end_chunk)}\n\n"
+                yield "data: [DONE]\n\n"
+                app_state.store.record_gateway_log(
+                    GatewayLogEntry(
+                        log_id=f"gw_{uuid4().hex[:10]}",
+                        timestamp=datetime.now(UTC),
+                        endpoint="/v1/chat/completions",
+                        rule_id=explain.selected_rule_id,
+                        runtime_id=adapter.runtime_id,
+                        model_id=selected_model,
+                        run_mode=run_mode,  # type: ignore[arg-type]
+                        status_code=200,
+                        latency_ms=round((time.perf_counter() - t0) * 1000, 2),
+                    )
+                )
+
+            return StreamingResponse(event_stream(), media_type="text/event-stream", headers=headers)
+
+        try:
+            result = await adapter.chat_completion(
+                model=selected_model,
+                messages=messages,
+                max_tokens=max_tokens,
+                temperature=temperature,
+            )
+        except RuntimeAdapterError as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
+
+        for k, v in headers.items():
+            response.headers[k] = v
+
+        usage = result.get("usage") or {}
+        app_state.store.record_gateway_log(
+            GatewayLogEntry(
+                log_id=f"gw_{uuid4().hex[:10]}",
+                timestamp=datetime.now(UTC),
+                endpoint="/v1/chat/completions",
+                rule_id=explain.selected_rule_id,
+                runtime_id=adapter.runtime_id,
+                model_id=selected_model,
+                run_mode=run_mode,  # type: ignore[arg-type]
+                status_code=200,
+                latency_ms=round((time.perf_counter() - t0) * 1000, 2),
+                prompt_tokens=usage.get("prompt_tokens"),
+                completion_tokens=usage.get("completion_tokens"),
+            )
+        )
+
+        return {
+            "id": f"chatcmpl-{uuid4().hex[:16]}",
+            "object": "chat.completion",
+            "created": int(datetime.now(UTC).timestamp()),
+            "model": selected_model,
+            "choices": [
+                {
+                    "index": 0,
+                    "message": {"role": "assistant", "content": result.get("content", "")},
+                    "finish_reason": result.get("finish_reason", "stop"),
+                }
+            ],
+            "usage": usage,
+            "localflow": {
+                "runtime_id": adapter.runtime_id,
+                "run_mode": run_mode,
+                "rule_id": explain.selected_rule_id,
+                "used_fallback": explain.used_fallback,
+                "timings": result.get("timings"),
+            },
+        }
+
+    @app.post("/v1/embeddings", dependencies=[Depends(verify_gateway_auth)])
+    async def openai_embeddings(
+        request: Request,
+        app_state: AppState = Depends(get_state),
+    ) -> dict[str, Any]:
+        app_state.record_gateway_hit()
+        payload = await request.json()
+        input_val = payload.get("input")
+        if not input_val:
+            raise HTTPException(status_code=400, detail="'input' field is required.")
+        requested_model = str(payload.get("model") or "auto")
+        runtime_id = "simulated"
+        model_id = "nomic-embed-text-v1.5"
+        if "/" in requested_model:
+            runtime_id, model_id = requested_model.split("/", 1)
+        else:
+            runtimes = await app_state.registry.probe_all()
+            explain = evaluate_routes(
+                req=RouteExplainRequest(
+                    task="embeddings",
+                    modality="embeddings",
+                    context_tokens=512,
+                    latency_preference="fastest",
+                    privacy_mode="strict_local",
+                ),
+                rules=app_state.store.list_routing_rules(),
+                runtimes=runtimes,
+            )
+            if explain.selected_runtime and explain.selected_model:
+                runtime_id = explain.selected_runtime
+                model_id = explain.selected_model
+
+        adapter = app_state.registry.get(runtime_id)
+        if not adapter:
+            raise HTTPException(status_code=404, detail=f"Runtime '{runtime_id}' not found.")
+        try:
+            return await adapter.create_embedding(model=model_id, input_text=input_val)
+        except CapabilityNotSupportedError as exc:
+            raise HTTPException(status_code=501, detail=str(exc)) from exc
+        except RuntimeAdapterError as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
+
+    # Optional static UI mounting for single-command production runs
+    resolved_static = static_dir or (Path(__file__).resolve().parents[2] / "frontend" / "dist")
+    if resolved_static.exists() and (resolved_static / "index.html").exists():
+        assets_dir = resolved_static / "assets"
+        if assets_dir.exists():
+            app.mount("/assets", StaticFiles(directory=assets_dir), name="assets")
+
+        @app.get("/", include_in_schema=False)
+        @app.get("/{full_path:path}", include_in_schema=False)
+        def serve_spa(full_path: str = "") -> FileResponse:
+            candidate = resolved_static / full_path
+            if full_path and candidate.exists() and candidate.is_file():
+                return FileResponse(candidate)
+            return FileResponse(resolved_static / "index.html")
+
+    return app
