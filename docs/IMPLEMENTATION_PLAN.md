@@ -46,4 +46,4 @@ LocalFlow AI uses an offline-first split architecture:
 - [x] SQLite persists benchmark metadata and routing history without storing private prompt bodies by default.
 - [x] All automated tests (unit, integration, edge-case matrix, frontend tests, build, and browser E2E) pass and are documented accurately.
 - [x] Repository includes `README.md`, `LICENSE`, `CONTRIBUTING.md`, `CODE_OF_CONDUCT.md`, `SECURITY.md`, `CHANGELOG.md`, `docs/architecture.md`, `docs/hardware-support-matrix.md`, `docs/security-privacy.md`, `docs/decisions/`, `.env.example`, `.github/workflows/ci.yml`, and `AGENTS.md`.
-- [ ] Clean git history on `main`, secret scan clean, and published to public GitHub repo `localflow-ai` (or any external gate explicitly documented).
+- [x] Clean git history on `main`, secret scan clean, and published to public GitHub repo `localflow-ai` (or any external gate explicitly documented).
