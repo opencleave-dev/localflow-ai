@@ -6,6 +6,7 @@ import ast
 import csv
 import io
 import json
+import re
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -20,6 +21,8 @@ from localflow.schemas import (
     BenchmarkRun,
     BenchmarkRunRequest,
     BenchmarkSuiteInfo,
+    CustomBenchmarkSuite,
+    EvaluatorType,
     HardwareProfile,
     RunMode,
 )
@@ -167,16 +170,110 @@ SUITE_CASES: dict[str, list[BenchmarkCase]] = {
 }
 
 
-def list_benchmark_suites() -> list[BenchmarkSuiteInfo]:
-    return list(SUITE_METADATA.values())
+def build_custom_evaluator(
+    evaluator_type: EvaluatorType,
+    evaluator_arg: str,
+) -> Callable[[str], tuple[float, bool, str]]:
+    """Build a deterministic quality evaluator for user-created benchmark suites."""
+    if evaluator_type == "python_ast":
+
+        def _check_ast(output: str) -> tuple[float, bool, str]:
+            cleaned = output.strip()
+            if "```" in cleaned:
+                lines = [ln for ln in cleaned.splitlines() if not ln.strip().startswith("```")]
+                cleaned = "\n".join(lines)
+            try:
+                ast.parse(cleaned)
+            except SyntaxError as exc:
+                return 0.2, False, f"Python syntax error: {exc}"
+            if evaluator_arg and evaluator_arg not in cleaned:
+                return 0.6, False, f"Valid AST, missing expected symbol '{evaluator_arg}'."
+            return 1.0, True, "Valid Python AST matching rubric."
+
+        return _check_ast
+
+    if evaluator_type == "json_keys":
+        required = {k.strip() for k in evaluator_arg.split(",") if k.strip()}
+
+        def _check_json(output: str) -> tuple[float, bool, str]:
+            start, end = output.find("{"), output.rfind("}")
+            if start == -1 or end <= start:
+                return 0.0, False, "No JSON object detected."
+            try:
+                obj = json.loads(output[start : end + 1])
+            except json.JSONDecodeError as exc:
+                return 0.2, False, f"Invalid JSON: {exc}"
+            if not required:
+                return 1.0, True, "Valid JSON object."
+            present = required.intersection(obj.keys())
+            score = round(len(present) / len(required), 2)
+            return score, len(present) == len(required), f"Matched {len(present)}/{len(required)} keys."
+
+        return _check_json
+
+    if evaluator_type == "regex_match":
+        pattern = re.compile(evaluator_arg or ".*", re.IGNORECASE | re.DOTALL)
+
+        def _check_regex(output: str) -> tuple[float, bool, str]:
+            if pattern.search(output):
+                return 1.0, True, f"Matched pattern /{pattern.pattern}/."
+            return 0.0, False, f"Output did not match /{pattern.pattern}/."
+
+        return _check_regex
+
+    # Default: contains_all (comma-separated substrings)
+    tokens = [t.strip().lower() for t in evaluator_arg.split(",") if t.strip()]
+
+    def _check_contains(output: str) -> tuple[float, bool, str]:
+        if not tokens:
+            return (1.0, True, "Non-empty response.") if output.strip() else (0.0, False, "Empty output.")
+        lower = output.lower()
+        hits = [tok for tok in tokens if tok in lower]
+        score = round(len(hits) / len(tokens), 2)
+        return score, len(hits) == len(tokens), f"Matched {len(hits)}/{len(tokens)} required terms."
+
+    return _check_contains
+
+
+def list_benchmark_suites(
+    custom_suites: list[CustomBenchmarkSuite] | None = None,
+) -> list[BenchmarkSuiteInfo]:
+    suites = list(SUITE_METADATA.values())
+    for cs in custom_suites or []:
+        suites.append(
+            BenchmarkSuiteInfo(
+                suite_id=cs.suite_id,
+                name=cs.name,
+                task=cs.task,
+                description=cs.description,
+                case_count=1,
+                evaluation_method=f"Custom ({cs.evaluator_type}: {cs.evaluator_arg or 'default'})",
+                is_custom=True,
+                evaluator_type=cs.evaluator_type,
+            )
+        )
+    return suites
 
 
 async def run_benchmark_suite(
     adapter: RuntimeAdapter,
     req: BenchmarkRunRequest,
     hardware: HardwareProfile,
+    custom_suite: CustomBenchmarkSuite | None = None,
 ) -> BenchmarkRun:
     cases = SUITE_CASES.get(req.suite_id)
+    if not cases and custom_suite is not None:
+        cases = [
+            BenchmarkCase(
+                case_id=custom_suite.suite_id,
+                label=custom_suite.name,
+                prompt=custom_suite.prompt,
+                evaluator=build_custom_evaluator(
+                    custom_suite.evaluator_type,
+                    custom_suite.evaluator_arg,
+                ),
+            )
+        ]
     if not cases:
         raise KeyError(f"Unknown benchmark suite '{req.suite_id}'.")
 

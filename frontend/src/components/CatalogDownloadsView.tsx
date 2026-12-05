@@ -1,7 +1,7 @@
 import { useState } from "react";
-import { CheckCircle2, Download, Globe, Lock, Search, ShieldAlert, XCircle } from "lucide-react";
+import { CheckCircle2, Download, FileCode2, Globe, Lock, Search, ShieldAlert, XCircle } from "lucide-react";
 import { api } from "../api";
-import type { DownloadJob, ModelCatalogEntry } from "../types";
+import type { DownloadJob, GGUFInspectResponse, ModelCatalogEntry } from "../types";
 
 interface CatalogDownloadsViewProps {
   catalog: ModelCatalogEntry[];
@@ -32,6 +32,22 @@ export function CatalogDownloadsView({
   const [simulateDownload, setSimulateDownload] = useState(true);
   const [hfResults, setHfResults] = useState<Array<Record<string, unknown>>>([]);
   const [hfLoading, setHfLoading] = useState(false);
+  const [ggufPath, setGgufPath] = useState("");
+  const [ggufInfo, setGgufInfo] = useState<GGUFInspectResponse | null>(null);
+
+  const handleInspectGguf = async () => {
+    if (!ggufPath.trim()) {
+      onToast("Enter a local .gguf file path to inspect.", "error");
+      return;
+    }
+    try {
+      const info = await api.inspectGguf(ggufPath.trim());
+      setGgufInfo(info);
+      onToast(info.valid_gguf ? `Valid GGUF v${info.version} header verified.` : "File does not contain GGUF magic header.", info.valid_gguf ? "ok" : "error");
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : "GGUF inspection failed", "error");
+    }
+  };
 
   const filtered = catalog.filter((entry) => {
     const q = search.trim().toLowerCase();
@@ -343,6 +359,42 @@ export function CatalogDownloadsView({
               </button>
             </div>
           )}
+
+          {/* Local GGUF Binary Inspector */}
+          <div className="rounded-xl border border-obsidian-700 bg-obsidian-900/90 p-4 space-y-3">
+            <h3 className="text-sm font-semibold text-white flex items-center gap-2">
+              <FileCode2 className="w-4 h-4 text-sky-400" />
+              Inspect Local .gguf File Header
+            </h3>
+            <div className="flex gap-2">
+              <input
+                type="text"
+                value={ggufPath}
+                onChange={(e) => setGgufPath(e.target.value)}
+                placeholder=".localflow/models/model.gguf"
+                aria-label="Local GGUF File Path"
+                className="flex-1 px-3 py-2 rounded-lg bg-obsidian-950 border border-obsidian-700 text-xs font-mono text-white"
+              />
+              <button
+                onClick={handleInspectGguf}
+                className="px-3 py-2 rounded-lg bg-sky-500/20 hover:bg-sky-500/30 border border-sky-500/40 text-xs font-medium text-sky-300"
+              >
+                Inspect GGUF
+              </button>
+            </div>
+            {ggufInfo && (
+              <div className="rounded-lg border border-obsidian-700 bg-obsidian-950 p-3 text-[11px] font-mono space-y-1">
+                <div className={ggufInfo.valid_gguf ? "text-emerald-300" : "text-rose-300"}>
+                  {ggufInfo.valid_gguf
+                    ? `VALID GGUF v${ggufInfo.version} (${ggufInfo.tensor_count} tensors, ${ggufInfo.metadata_kv_count} KV pairs)`
+                    : `INVALID MAGIC '${ggufInfo.magic}'`}
+                </div>
+                <div className="text-slate-400 break-all">
+                  Size: {ggufInfo.file_size_bytes.toLocaleString()} B · SHA-256: {ggufInfo.sha256}
+                </div>
+              </div>
+            )}
+          </div>
 
           {/* Download Queue */}
           <div className="rounded-xl border border-obsidian-700 bg-obsidian-900/90 p-4 space-y-3">

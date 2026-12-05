@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import shutil
 import subprocess
 from datetime import UTC, datetime
@@ -51,6 +52,47 @@ def _query_nvidia_telemetry() -> tuple[float | None, float | None, float | None]
         return None, None, None
 
 
+def _query_rocm_telemetry() -> tuple[float | None, float | None, float | None]:
+    rocm_smi = shutil.which("rocm-smi")
+    if not rocm_smi:
+        return None, None, None
+    try:
+        res = subprocess.run(  # noqa: S603
+            [rocm_smi, "--showmeminfo", "vram", "--showuse", "--json"],
+            capture_output=True,
+            text=True,
+            timeout=2,
+            check=False,
+        )
+        if res.returncode != 0 or not res.stdout.strip():
+            return None, None, None
+        parsed = json.loads(res.stdout)
+        if not isinstance(parsed, dict):
+            return None, None, None
+        util_vals: list[float] = []
+        used_vals: list[float] = []
+        total_vals: list[float] = []
+        for card_data in parsed.values():
+            if not isinstance(card_data, dict):
+                continue
+            use_str = card_data.get("GPU use (%)")
+            tot_b = card_data.get("VRAM Total Memory (B)")
+            used_b = card_data.get("VRAM Total Used Memory (B)")
+            if use_str is not None and tot_b is not None and used_b is not None:
+                util_vals.append(float(use_str))
+                used_vals.append(float(used_b) / (1024**2))
+                total_vals.append(float(tot_b) / (1024**2))
+        if not util_vals:
+            return None, None, None
+        return (
+            round(sum(util_vals) / len(util_vals), 1),
+            round(sum(used_vals), 1),
+            round(sum(total_vals), 1),
+        )
+    except (OSError, subprocess.TimeoutExpired, ValueError, json.JSONDecodeError):
+        return None, None, None
+
+
 def capture_telemetry(
     hardware: HardwareProfile,
     runtimes: list[RuntimeStatus],
@@ -61,11 +103,12 @@ def capture_telemetry(
     du = psutil.disk_usage(str(data_dir.resolve() if data_dir.exists() else Path.cwd()))
     cpu_pct = psutil.cpu_percent(interval=None)
 
-    gpu_util, vram_used, vram_total = (
-        _query_nvidia_telemetry()
-        if ("cuda" in hardware.accelerators and not hardware.is_synthetic)
-        else (None, None, None)
-    )
+    gpu_util, vram_used, vram_total = (None, None, None)
+    if not hardware.is_synthetic:
+        if "cuda" in hardware.accelerators:
+            gpu_util, vram_used, vram_total = _query_nvidia_telemetry()
+        elif "rocm" in hardware.accelerators:
+            gpu_util, vram_used, vram_total = _query_rocm_telemetry()
 
     if gpu_util is not None and vram_used is not None and vram_total is not None:
         gpu_util_metric = MetricValue(supported=True, value=gpu_util, unit="%", source="detected")

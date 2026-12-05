@@ -8,6 +8,7 @@ contents are NEVER stored in SQLite by default.
 from __future__ import annotations
 
 import hashlib
+import json
 import secrets
 import sqlite3
 from datetime import UTC, datetime
@@ -17,13 +18,19 @@ from uuid import uuid4
 
 from localflow.schemas import (
     BenchmarkRun,
+    CustomBenchmarkSuite,
+    CustomBenchmarkSuiteCreate,
+    CustomRuntimeConfig,
+    CustomRuntimeCreate,
     DownloadJob,
     GatewayLogEntry,
+    GatewayStats,
     GatewayTokenCreated,
     GatewayTokenPublic,
     HardwareProfile,
     RoutingRule,
     RoutingRuleCreate,
+    TokenScope,
 )
 
 
@@ -38,7 +45,7 @@ def hash_token(plaintext: str) -> str:
 class LocalFlowStore:
     """Thread-safe SQLite store using WAL mode and explicit parameterized queries."""
 
-    SCHEMA_VERSION = 1
+    SCHEMA_VERSION = 2
 
     def __init__(self, db_path: Path) -> None:
         self.db_path = db_path
@@ -122,6 +129,7 @@ class LocalFlowStore:
                     token_id TEXT PRIMARY KEY,
                     label TEXT NOT NULL,
                     prefix TEXT NOT NULL,
+                    scope TEXT NOT NULL DEFAULT 'inference',
                     token_hash TEXT NOT NULL UNIQUE,
                     created_at TEXT NOT NULL,
                     last_used_at TEXT
@@ -141,8 +149,30 @@ class LocalFlowStore:
                     completion_tokens INTEGER,
                     privacy_note TEXT NOT NULL
                 );
+
+                CREATE TABLE IF NOT EXISTS custom_runtimes (
+                    runtime_id TEXT PRIMARY KEY,
+                    display_name TEXT NOT NULL,
+                    endpoint TEXT NOT NULL,
+                    supported_quantizations_json TEXT NOT NULL,
+                    created_at TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS custom_suites (
+                    suite_id TEXT PRIMARY KEY,
+                    name TEXT NOT NULL,
+                    task TEXT NOT NULL,
+                    description TEXT NOT NULL,
+                    prompt TEXT NOT NULL,
+                    evaluator_type TEXT NOT NULL,
+                    evaluator_arg TEXT NOT NULL,
+                    created_at TEXT NOT NULL
+                );
                 """
             )
+            cols = {str(r["name"]) for r in conn.execute("PRAGMA table_info(gateway_tokens)").fetchall()}
+            if "scope" not in cols:
+                conn.execute("ALTER TABLE gateway_tokens ADD COLUMN scope TEXT NOT NULL DEFAULT 'inference'")
             conn.execute(
                 "INSERT OR REPLACE INTO schema_meta (key, value) VALUES (?, ?)",
                 ("schema_version", str(self.SCHEMA_VERSION)),
@@ -420,7 +450,11 @@ class LocalFlowStore:
             ).fetchall()
         return [DownloadJob.model_validate_json(row["payload_json"]) for row in rows]
 
-    def create_gateway_token(self, label: str) -> GatewayTokenCreated:
+    def create_gateway_token(
+        self,
+        label: str,
+        scope: TokenScope = "inference",
+    ) -> GatewayTokenCreated:
         token_id = f"tok_{uuid4().hex[:10]}"
         plaintext = f"lf_{secrets.token_urlsafe(24)}"
         prefix = plaintext[:10]
@@ -428,15 +462,16 @@ class LocalFlowStore:
         with self._connect() as conn:
             conn.execute(
                 """
-                INSERT INTO gateway_tokens (token_id, label, prefix, token_hash, created_at)
-                VALUES (?, ?, ?, ?, ?)
+                INSERT INTO gateway_tokens (token_id, label, prefix, scope, token_hash, created_at)
+                VALUES (?, ?, ?, ?, ?, ?)
                 """,
-                (token_id, label, prefix, hash_token(plaintext), now.isoformat()),
+                (token_id, label, prefix, scope, hash_token(plaintext), now.isoformat()),
             )
         return GatewayTokenCreated(
             token_id=token_id,
             label=label,
             prefix=prefix,
+            scope=scope,
             created_at=now,
             last_used_at=None,
             plaintext_token=plaintext,
@@ -452,47 +487,56 @@ class LocalFlowStore:
                 return
             conn.execute(
                 """
-                INSERT INTO gateway_tokens (token_id, label, prefix, token_hash, created_at)
-                VALUES (?, ?, ?, ?, ?)
+                INSERT INTO gateway_tokens (token_id, label, prefix, scope, token_hash, created_at)
+                VALUES (?, ?, ?, ?, ?, ?)
                 """,
                 (
                     f"tok_{uuid4().hex[:10]}",
                     "bootstrap-env-token",
                     plaintext[:10],
+                    "admin",
                     token_hash,
                     _utc_now(),
                 ),
             )
 
-    def verify_gateway_token(self, plaintext: str) -> bool:
+    def verify_gateway_token_scope(self, plaintext: str) -> TokenScope | None:
         token_hash = hash_token(plaintext)
         with self._connect() as conn:
             row = conn.execute(
-                "SELECT token_id FROM gateway_tokens WHERE token_hash = ?", (token_hash,)
+                "SELECT token_id, scope FROM gateway_tokens WHERE token_hash = ?", (token_hash,)
             ).fetchone()
             if not row:
-                return False
+                return None
             conn.execute(
                 "UPDATE gateway_tokens SET last_used_at = ? WHERE token_id = ?",
                 (_utc_now(), row["token_id"]),
             )
-            return True
+            scope = str(row["scope"] or "inference")
+            if scope in {"inference", "read", "admin"}:
+                return scope  # type: ignore[return-value]
+            return "inference"
+
+    def verify_gateway_token(self, plaintext: str) -> bool:
+        return self.verify_gateway_token_scope(plaintext) is not None
 
     def list_gateway_tokens(self) -> list[GatewayTokenPublic]:
         with self._connect() as conn:
             rows = conn.execute(
                 """
-                SELECT token_id, label, prefix, created_at, last_used_at
+                SELECT token_id, label, prefix, scope, created_at, last_used_at
                 FROM gateway_tokens ORDER BY created_at DESC
                 """
             ).fetchall()
         result: list[GatewayTokenPublic] = []
         for row in rows:
+            scope = str(row["scope"] or "inference")
             result.append(
                 GatewayTokenPublic(
                     token_id=str(row["token_id"]),
                     label=str(row["label"]),
                     prefix=str(row["prefix"]),
+                    scope=scope if scope in {"inference", "read", "admin"} else "inference",  # type: ignore[arg-type]
                     created_at=datetime.fromisoformat(str(row["created_at"])),
                     last_used_at=(
                         datetime.fromisoformat(str(row["last_used_at"])) if row["last_used_at"] else None
@@ -549,6 +593,158 @@ class LocalFlowStore:
             data["timestamp"] = datetime.fromisoformat(str(data["timestamp"]))
             logs.append(GatewayLogEntry.model_validate(data))
         return logs
+
+    def compute_gateway_stats(self, rate_limit_rpm: int) -> GatewayStats:
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT runtime_id, run_mode, status_code, latency_ms FROM gateway_audit_logs"
+            ).fetchall()
+        if not rows:
+            return GatewayStats(
+                total_requests=0,
+                real_requests=0,
+                simulated_requests=0,
+                blocked_requests=0,
+                error_requests=0,
+                p50_latency_ms=0.0,
+                p95_latency_ms=0.0,
+                rate_limit_rpm=rate_limit_rpm,
+                by_runtime={},
+            )
+        latencies = sorted(float(r["latency_ms"]) for r in rows)
+        n = len(latencies)
+        p50 = round(latencies[int(0.5 * (n - 1))], 2)
+        p95 = round(latencies[min(n - 1, int(0.95 * (n - 1)))], 2)
+        by_runtime: dict[str, int] = {}
+        real_cnt = 0
+        sim_cnt = 0
+        blocked_cnt = 0
+        err_cnt = 0
+        for row in rows:
+            mode = str(row["run_mode"])
+            if mode == "real":
+                real_cnt += 1
+            elif mode == "simulated":
+                sim_cnt += 1
+            else:
+                blocked_cnt += 1
+            if int(row["status_code"]) >= 400:
+                err_cnt += 1
+            rt = str(row["runtime_id"] or "blocked")
+            by_runtime[rt] = by_runtime.get(rt, 0) + 1
+        return GatewayStats(
+            total_requests=n,
+            real_requests=real_cnt,
+            simulated_requests=sim_cnt,
+            blocked_requests=blocked_cnt,
+            error_requests=err_cnt,
+            p50_latency_ms=p50,
+            p95_latency_ms=p95,
+            rate_limit_rpm=rate_limit_rpm,
+            by_runtime=by_runtime,
+        )
+
+    def save_custom_runtime(self, item: CustomRuntimeCreate) -> CustomRuntimeConfig:
+        now = datetime.now(UTC)
+        stored = CustomRuntimeConfig(**item.model_dump(), created_at=now)
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT OR REPLACE INTO custom_runtimes (
+                    runtime_id, display_name, endpoint, supported_quantizations_json, created_at
+                ) VALUES (?, ?, ?, ?, ?)
+                """,
+                (
+                    stored.runtime_id,
+                    stored.display_name,
+                    stored.endpoint,
+                    json.dumps(stored.supported_quantizations),
+                    stored.created_at.isoformat(),
+                ),
+            )
+        return stored
+
+    def list_custom_runtimes(self) -> list[CustomRuntimeConfig]:
+        with self._connect() as conn:
+            rows = conn.execute("SELECT * FROM custom_runtimes ORDER BY created_at ASC").fetchall()
+        items: list[CustomRuntimeConfig] = []
+        for row in rows:
+            items.append(
+                CustomRuntimeConfig(
+                    runtime_id=str(row["runtime_id"]),
+                    display_name=str(row["display_name"]),
+                    endpoint=str(row["endpoint"]),
+                    supported_quantizations=json.loads(str(row["supported_quantizations_json"])),
+                    created_at=datetime.fromisoformat(str(row["created_at"])),
+                )
+            )
+        return items
+
+    def delete_custom_runtime(self, runtime_id: str) -> bool:
+        with self._connect() as conn:
+            cursor = conn.execute("DELETE FROM custom_runtimes WHERE runtime_id = ?", (runtime_id,))
+            return cursor.rowcount > 0
+
+    def save_custom_suite(self, item: CustomBenchmarkSuiteCreate) -> CustomBenchmarkSuite:
+        now = datetime.now(UTC)
+        stored = CustomBenchmarkSuite(**item.model_dump(), created_at=now)
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT OR REPLACE INTO custom_suites (
+                    suite_id, name, task, description, prompt, evaluator_type, evaluator_arg, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    stored.suite_id,
+                    stored.name,
+                    stored.task,
+                    stored.description,
+                    stored.prompt,
+                    stored.evaluator_type,
+                    stored.evaluator_arg,
+                    stored.created_at.isoformat(),
+                ),
+            )
+        return stored
+
+    def list_custom_suites(self) -> list[CustomBenchmarkSuite]:
+        with self._connect() as conn:
+            rows = conn.execute("SELECT * FROM custom_suites ORDER BY created_at ASC").fetchall()
+        return [
+            CustomBenchmarkSuite(
+                suite_id=str(row["suite_id"]),
+                name=str(row["name"]),
+                task=str(row["task"]),  # type: ignore[arg-type]
+                description=str(row["description"]),
+                prompt=str(row["prompt"]),
+                evaluator_type=str(row["evaluator_type"]),  # type: ignore[arg-type]
+                evaluator_arg=str(row["evaluator_arg"]),
+                created_at=datetime.fromisoformat(str(row["created_at"])),
+            )
+            for row in rows
+        ]
+
+    def get_custom_suite(self, suite_id: str) -> CustomBenchmarkSuite | None:
+        with self._connect() as conn:
+            row = conn.execute("SELECT * FROM custom_suites WHERE suite_id = ?", (suite_id,)).fetchone()
+        if not row:
+            return None
+        return CustomBenchmarkSuite(
+            suite_id=str(row["suite_id"]),
+            name=str(row["name"]),
+            task=str(row["task"]),  # type: ignore[arg-type]
+            description=str(row["description"]),
+            prompt=str(row["prompt"]),
+            evaluator_type=str(row["evaluator_type"]),  # type: ignore[arg-type]
+            evaluator_arg=str(row["evaluator_arg"]),
+            created_at=datetime.fromisoformat(str(row["created_at"])),
+        )
+
+    def delete_custom_suite(self, suite_id: str) -> bool:
+        with self._connect() as conn:
+            cursor = conn.execute("DELETE FROM custom_suites WHERE suite_id = ?", (suite_id,))
+            return cursor.rowcount > 0
 
     def dump_export_summary(self) -> dict[str, Any]:
         return {

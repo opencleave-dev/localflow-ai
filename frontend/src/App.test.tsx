@@ -92,6 +92,7 @@ describe("LocalFlow Cockpit UI", () => {
         if (url.includes("/api/v1/hardware/profiles")) return json([mockHardware]);
         if (url.includes("/api/v1/hardware")) return json(mockHardware);
         if (url.includes("/api/v1/catalog")) return json(mockCatalog);
+        if (url.includes("/api/v1/runtimes/custom")) return json([]);
         if (url.includes("/api/v1/runtimes")) {
           return json([
             {
@@ -121,6 +122,17 @@ describe("LocalFlow Cockpit UI", () => {
             },
           ]);
         }
+        if (url.includes("/api/v1/telemetry/history")) {
+          return json([
+            {
+              captured_at: "2026-12-05T10:00:00Z",
+              cpu_percent: 15,
+              ram_used_gb: 5,
+              ram_total_gb: 16,
+              gpu_utilization_pct: null,
+            },
+          ]);
+        }
         if (url.includes("/api/v1/telemetry")) {
           return json({
             captured_at: "2026-12-05T10:00:00Z",
@@ -133,6 +145,19 @@ describe("LocalFlow Cockpit UI", () => {
             vram_total_mb: { supported: false, value: null, unit: "MB", source: "unavailable", reason: "No GPU" },
             gateway_rps: 0,
             active_runtime_models: [],
+          });
+        }
+        if (url.includes("/api/v1/gateway/stats")) {
+          return json({
+            total_requests: 2,
+            real_requests: 0,
+            simulated_requests: 2,
+            blocked_requests: 0,
+            error_requests: 0,
+            p50_latency_ms: 42.1,
+            p95_latency_ms: 85.4,
+            rate_limit_rpm: 120,
+            by_runtime: { simulated: 2 },
           });
         }
         if (url.includes("/api/v1/gateway/config")) {
@@ -241,11 +266,13 @@ describe("LocalFlow Cockpit UI", () => {
     await waitFor(() => {
       expect(screen.getByText("Local Operations Cockpit")).toBeInTheDocument();
     });
+    expect(screen.getByText("v0.2")).toBeInTheDocument();
     expect(screen.getByText("OFFLINE MODE")).toBeInTheDocument();
     expect(screen.getByText("Unsupported on host")).toBeInTheDocument();
 
     const nav = screen.getByRole("navigation", { name: "Primary Navigation" });
     fireEvent.click(within(nav).getByRole("button", { name: /Fit Advisor/i }));
+    expect(screen.getByLabelText("KV-Cache Precision")).toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: /Compute Fit/i }));
 
     await waitFor(() => {
@@ -256,12 +283,17 @@ describe("LocalFlow Cockpit UI", () => {
     await waitFor(() => {
       expect(screen.getByText("LICENSE GATE")).toBeInTheDocument();
     });
+    expect(screen.getByText("Inspect Local .gguf File Header")).toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: /Download Q4_K_M/i }));
     await waitFor(() => {
       expect(screen.getByText("License acceptance required.")).toBeInTheDocument();
     });
 
+    fireEvent.click(within(nav).getByRole("button", { name: /Benchmark Lab/i }));
+    expect(screen.getByRole("button", { name: /New Custom Suite/i })).toBeInTheDocument();
+
     fireEvent.click(within(nav).getByRole("button", { name: /Gateway & Routing/i }));
+    expect(screen.getByText("P50 LATENCY")).toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: /Explain Route Resolution/i }));
     await waitFor(() => {
       expect(screen.getByText(/FALLBACK USED/)).toBeInTheDocument();

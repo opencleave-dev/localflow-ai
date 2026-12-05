@@ -2,8 +2,10 @@ import { Activity, AlertTriangle, ArrowRight, Cpu, HardDrive, Network, RefreshCw
 import type {
   BenchmarkRun,
   GatewayConfigPublic,
+  GatewayStats,
   HardwareProfile,
   RuntimeStatus,
+  TelemetryHistoryPoint,
   TelemetrySnapshot,
 } from "../types";
 import { ModeBadge, ProvenanceBadge, RuntimeStatusPill } from "./StatusBadge";
@@ -12,18 +14,37 @@ interface OverviewViewProps {
   hardware: HardwareProfile;
   runtimes: RuntimeStatus[];
   telemetry: TelemetrySnapshot | null;
+  telemetryHistory: TelemetryHistoryPoint[];
   benchmarks: BenchmarkRun[];
   gatewayConfig: GatewayConfigPublic | null;
+  gatewayStats: GatewayStats | null;
   onRefresh: () => void;
   onNavigate: (tab: string) => void;
+}
+
+function buildSparklinePoints(values: number[], width: number, height: number, maxVal = 100): string {
+  if (values.length === 0) return "";
+  if (values.length === 1) {
+    const y = Math.round(height - (Math.min(maxVal, values[0]) / maxVal) * (height - 4) - 2);
+    return `0,${y} ${width},${y}`;
+  }
+  return values
+    .map((val, idx) => {
+      const x = Math.round((idx / (values.length - 1)) * width);
+      const y = Math.round(height - (Math.min(maxVal, Math.max(0, val)) / maxVal) * (height - 4) - 2);
+      return `${x},${y}`;
+    })
+    .join(" ");
 }
 
 export function OverviewView({
   hardware,
   runtimes,
   telemetry,
+  telemetryHistory,
   benchmarks,
   gatewayConfig,
+  gatewayStats,
   onRefresh,
   onNavigate,
 }: OverviewViewProps) {
@@ -113,6 +134,27 @@ export function OverviewView({
                   : "Unsupported on host"}
               </span>
             </div>
+            {telemetryHistory.length > 0 && (
+              <div className="pt-1">
+                <div className="flex justify-between text-[10px] font-mono text-slate-500 mb-0.5">
+                  <span>CPU% ({telemetry?.cpu_percent.value ?? 0}%)</span>
+                  <span>{telemetryHistory.length} samples</span>
+                </div>
+                <svg viewBox="0 0 180 28" className="w-full h-7 rounded bg-obsidian-950/70 border border-obsidian-800">
+                  <polyline
+                    fill="none"
+                    stroke="#38BDF8"
+                    strokeWidth="1.75"
+                    points={buildSparklinePoints(
+                      telemetryHistory.map((p) => p.cpu_percent),
+                      180,
+                      28,
+                      100
+                    )}
+                  />
+                </svg>
+              </div>
+            )}
           </div>
         </div>
 
@@ -158,6 +200,11 @@ export function OverviewView({
               <span className="px-2 py-0.5 rounded bg-obsidian-800 text-slate-300 text-[11px] font-mono">
                 {gatewayConfig?.offline_mode ? "OFFLINE ENFORCED" : "REGISTRY ONLINE"}
               </span>
+              {gatewayStats && (
+                <span className="px-2 py-0.5 rounded bg-sky-500/15 text-sky-300 text-[11px] font-mono tabular-nums">
+                  {gatewayStats.total_requests} req · p50 {gatewayStats.p50_latency_ms}ms
+                </span>
+              )}
             </div>
           </div>
           <button

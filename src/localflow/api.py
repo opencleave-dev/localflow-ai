@@ -22,6 +22,7 @@ from pydantic import ValidationError
 from localflow import __version__
 from localflow.adapters import (
     CapabilityNotSupportedError,
+    GenericOpenAIAdapter,
     RuntimeAdapterError,
     RuntimeRegistry,
 )
@@ -42,6 +43,7 @@ from localflow.catalog import (
 from localflow.config import Settings
 from localflow.downloads import DownloadManager, DownloadValidationError
 from localflow.gateway import evaluate_routes
+from localflow.gguf import GGUFValidationError, inspect_gguf_file
 from localflow.monitor import capture_telemetry
 from localflow.probe import get_profile_by_id, get_synthetic_profiles, probe_host
 from localflow.schemas import (
@@ -49,15 +51,21 @@ from localflow.schemas import (
     BenchmarkRun,
     BenchmarkRunRequest,
     BenchmarkSuiteInfo,
+    CustomBenchmarkSuiteCreate,
+    CustomRuntimeConfig,
+    CustomRuntimeCreate,
     DownloadJob,
     DownloadRequest,
     FitRequest,
     FitResponse,
     GatewayConfigPublic,
     GatewayLogEntry,
+    GatewayStats,
     GatewayTokenCreate,
     GatewayTokenCreated,
     GatewayTokenPublic,
+    GGUFInspectRequest,
+    GGUFInspectResponse,
     HardwareProfile,
     ModelCatalogEntry,
     RouteExplainRequest,
@@ -66,9 +74,12 @@ from localflow.schemas import (
     RoutingRuleCreate,
     RuntimeStatus,
     SettingsUpdateRequest,
+    TelemetryHistoryPoint,
     TelemetrySnapshot,
 )
 from localflow.storage import LocalFlowStore
+
+_BUILTIN_RUNTIME_IDS = {"ollama", "llamacpp", "lmstudio", "vllm", "mlx", "simulated"}
 
 
 class AppState:
@@ -97,12 +108,23 @@ class AppState:
         self.host_profile: HardwareProfile = probe_host(settings.data_dir)
         self.store.save_hardware_snapshot(self.host_profile)
         self.registry = RuntimeRegistry(settings, binaries=self.host_profile.runtime_binaries)
+        for custom_rt in self.store.list_custom_runtimes():
+            self.registry.register(
+                GenericOpenAIAdapter(
+                    runtime_id=custom_rt.runtime_id,
+                    display_name=custom_rt.display_name,
+                    endpoint=custom_rt.endpoint,
+                    supported_quantizations=custom_rt.supported_quantizations,
+                )
+            )
         self.downloads = DownloadManager(
             store=self.store,
             default_models_dir=settings.models_dir,
             ollama_url=settings.ollama_url,
         )
-        self.request_timestamps: deque[float] = deque(maxlen=200)
+        self.request_timestamps: deque[float] = deque(maxlen=500)
+        self.inference_timestamps: deque[float] = deque(maxlen=500)
+        self.telemetry_history: deque[TelemetryHistoryPoint] = deque(maxlen=30)
 
     def current_hardware(self, profile_id: str | None = None) -> HardwareProfile:
         target = profile_id or self.active_profile_id
@@ -110,6 +132,24 @@ class AppState:
 
     def record_gateway_hit(self) -> None:
         self.request_timestamps.append(time.monotonic())
+
+    def record_inference_hit(self) -> None:
+        now = time.monotonic()
+        self.request_timestamps.append(now)
+        self.inference_timestamps.append(now)
+
+    def enforce_rate_limit(self) -> None:
+        rpm = self.settings.rate_limit_rpm
+        if rpm <= 0:
+            return
+        now = time.monotonic()
+        recent_minute = [ts for ts in self.inference_timestamps if now - ts <= 60.0]
+        if len(recent_minute) >= rpm:
+            raise HTTPException(
+                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                detail=f"Gateway rate limit exceeded ({rpm} requests/minute).",
+                headers={"Retry-After": "60"},
+            )
 
     def current_rps(self) -> float:
         now = time.monotonic()
@@ -158,9 +198,10 @@ def create_app(
     def get_state() -> AppState:
         return state
 
-    def verify_gateway_auth(
-        authorization: str | None = Header(default=None),
-        app_state: AppState = Depends(get_state),
+    def _verify_token(
+        authorization: str | None,
+        app_state: AppState,
+        require_inference_scope: bool,
     ) -> None:
         must_auth = (
             not app_state.settings.is_loopback and app_state.settings.lan_token_required
@@ -174,12 +215,31 @@ def create_app(
                 headers={"WWW-Authenticate": "Bearer"},
             )
         token = authorization.split(" ", 1)[1].strip()
-        if not token or not app_state.store.verify_gateway_token(token):
+        scope = app_state.store.verify_gateway_token_scope(token) if token else None
+        if scope is None:
             raise HTTPException(
                 status_code=status.HTTP_401_UNAUTHORIZED,
                 detail="Invalid or revoked gateway Bearer token.",
                 headers={"WWW-Authenticate": "Bearer"},
             )
+        if require_inference_scope and scope == "read":
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Token scope 'read' cannot invoke inference endpoints.",
+            )
+
+    def verify_gateway_auth(
+        authorization: str | None = Header(default=None),
+        app_state: AppState = Depends(get_state),
+    ) -> None:
+        _verify_token(authorization, app_state, require_inference_scope=False)
+
+    def verify_inference_auth(
+        authorization: str | None = Header(default=None),
+        app_state: AppState = Depends(get_state),
+    ) -> None:
+        _verify_token(authorization, app_state, require_inference_scope=True)
+        app_state.enforce_rate_limit()
 
     @app.get("/health")
     def health(app_state: AppState = Depends(get_state)) -> dict[str, Any]:
@@ -249,6 +309,49 @@ def create_app(
     async def list_runtimes(app_state: AppState = Depends(get_state)) -> list[RuntimeStatus]:
         return await app_state.registry.probe_all()
 
+    @app.get("/api/v1/runtimes/custom", response_model=list[CustomRuntimeConfig])
+    def list_custom_runtimes(app_state: AppState = Depends(get_state)) -> list[CustomRuntimeConfig]:
+        return app_state.store.list_custom_runtimes()
+
+    @app.post("/api/v1/runtimes/custom", response_model=CustomRuntimeConfig, status_code=201)
+    def register_custom_runtime(
+        body: CustomRuntimeCreate,
+        app_state: AppState = Depends(get_state),
+    ) -> CustomRuntimeConfig:
+        if body.runtime_id in _BUILTIN_RUNTIME_IDS:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Runtime ID '{body.runtime_id}' is reserved for a built-in adapter.",
+            )
+        if not body.endpoint.startswith(("http://", "https://")):
+            raise HTTPException(
+                status_code=400,
+                detail="Custom runtime endpoint must start with http:// or https://.",
+            )
+        saved = app_state.store.save_custom_runtime(body)
+        app_state.registry.register(
+            GenericOpenAIAdapter(
+                runtime_id=saved.runtime_id,
+                display_name=saved.display_name,
+                endpoint=saved.endpoint,
+                supported_quantizations=saved.supported_quantizations,
+            )
+        )
+        return saved
+
+    @app.delete("/api/v1/runtimes/custom/{runtime_id}", status_code=204)
+    def remove_custom_runtime(
+        runtime_id: str,
+        app_state: AppState = Depends(get_state),
+    ) -> Response:
+        if runtime_id in _BUILTIN_RUNTIME_IDS:
+            raise HTTPException(status_code=400, detail="Cannot delete built-in runtime adapters.")
+        deleted = app_state.store.delete_custom_runtime(runtime_id)
+        app_state.registry.unregister(runtime_id)
+        if not deleted:
+            raise HTTPException(status_code=404, detail=f"Custom runtime '{runtime_id}' not found.")
+        return Response(status_code=204)
+
     # --- Model Catalog ---
     @app.get("/api/v1/catalog", response_model=list[ModelCatalogEntry])
     def query_catalog(
@@ -261,13 +364,6 @@ def create_app(
         return search_offline_catalog(
             query=q, task=task, modality=modality, license_id=license_id, runtime_id=runtime_id
         )
-
-    @app.get("/api/v1/catalog/{model_id}", response_model=ModelCatalogEntry)
-    def get_model_detail(model_id: str) -> ModelCatalogEntry:
-        entry = get_catalog_entry(model_id)
-        if not entry:
-            raise HTTPException(status_code=404, detail=f"Model '{model_id}' not found in catalog.")
-        return entry
 
     @app.get("/api/v1/catalog/live/huggingface")
     async def lookup_huggingface(
@@ -289,6 +385,20 @@ def create_app(
                 status_code=502,
                 detail=f"Failed to query Hugging Face Hub API: {exc}",
             ) from exc
+
+    @app.post("/api/v1/catalog/inspect-gguf", response_model=GGUFInspectResponse)
+    def inspect_local_gguf(body: GGUFInspectRequest) -> GGUFInspectResponse:
+        try:
+            return inspect_gguf_file(body.file_path)
+        except GGUFValidationError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.get("/api/v1/catalog/{model_id}", response_model=ModelCatalogEntry)
+    def get_model_detail(model_id: str) -> ModelCatalogEntry:
+        entry = get_catalog_entry(model_id)
+        if not entry:
+            raise HTTPException(status_code=404, detail=f"Model '{model_id}' not found in catalog.")
+        return entry
 
     # --- Fit Advisor ---
     @app.post("/api/v1/advisor/recommend", response_model=FitResponse)
@@ -336,8 +446,40 @@ def create_app(
 
     # --- Benchmark Lab ---
     @app.get("/api/v1/benchmarks/suites", response_model=list[BenchmarkSuiteInfo])
-    def get_suites() -> list[BenchmarkSuiteInfo]:
-        return list_benchmark_suites()
+    def get_suites(app_state: AppState = Depends(get_state)) -> list[BenchmarkSuiteInfo]:
+        return list_benchmark_suites(app_state.store.list_custom_suites())
+
+    @app.post("/api/v1/benchmarks/suites", response_model=BenchmarkSuiteInfo, status_code=201)
+    def create_custom_suite(
+        body: CustomBenchmarkSuiteCreate,
+        app_state: AppState = Depends(get_state),
+    ) -> BenchmarkSuiteInfo:
+        if any(s.suite_id == body.suite_id and not s.is_custom for s in list_benchmark_suites()):
+            raise HTTPException(
+                status_code=400,
+                detail=f"Suite ID '{body.suite_id}' conflicts with a built-in suite.",
+            )
+        saved = app_state.store.save_custom_suite(body)
+        return BenchmarkSuiteInfo(
+            suite_id=saved.suite_id,
+            name=saved.name,
+            task=saved.task,
+            description=saved.description,
+            case_count=1,
+            evaluation_method=f"Custom ({saved.evaluator_type}: {saved.evaluator_arg or 'default'})",
+            is_custom=True,
+            evaluator_type=saved.evaluator_type,
+        )
+
+    @app.delete("/api/v1/benchmarks/suites/{suite_id}", status_code=204)
+    def delete_custom_suite(
+        suite_id: str,
+        app_state: AppState = Depends(get_state),
+    ) -> Response:
+        ok = app_state.store.delete_custom_suite(suite_id)
+        if not ok:
+            raise HTTPException(status_code=404, detail=f"Custom suite '{suite_id}' not found.")
+        return Response(status_code=204)
 
     @app.get("/api/v1/benchmarks", response_model=list[BenchmarkRun])
     def list_benchmarks(
@@ -356,7 +498,13 @@ def create_app(
             raise HTTPException(status_code=404, detail=f"Unknown runtime '{body.runtime_id}'.")
         try:
             hardware = app_state.current_hardware(body.hardware_profile_id)
-            run = await run_benchmark_suite(adapter=adapter, req=body, hardware=hardware)
+            custom_suite = app_state.store.get_custom_suite(body.suite_id)
+            run = await run_benchmark_suite(
+                adapter=adapter,
+                req=body,
+                hardware=hardware,
+                custom_suite=custom_suite,
+            )
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         except RuntimeAdapterError as exc:
@@ -417,12 +565,33 @@ def create_app(
     async def get_telemetry(app_state: AppState = Depends(get_state)) -> TelemetrySnapshot:
         runtimes = await app_state.registry.probe_all()
         hardware = app_state.current_hardware()
-        return capture_telemetry(
+        snapshot = capture_telemetry(
             hardware=hardware,
             runtimes=runtimes,
             data_dir=app_state.settings.data_dir,
             gateway_rps=app_state.current_rps(),
         )
+        app_state.telemetry_history.append(
+            TelemetryHistoryPoint(
+                captured_at=snapshot.captured_at,
+                cpu_percent=float(snapshot.cpu_percent.value or 0.0),
+                ram_used_gb=float(snapshot.ram_used_gb.value or 0.0),
+                ram_total_gb=float(snapshot.ram_total_gb.value or 0.0),
+                gpu_utilization_pct=(
+                    float(snapshot.gpu_utilization_pct.value)
+                    if snapshot.gpu_utilization_pct.supported
+                    and snapshot.gpu_utilization_pct.value is not None
+                    else None
+                ),
+            )
+        )
+        return snapshot
+
+    @app.get("/api/v1/telemetry/history", response_model=list[TelemetryHistoryPoint])
+    def get_telemetry_history(
+        app_state: AppState = Depends(get_state),
+    ) -> list[TelemetryHistoryPoint]:
+        return list(app_state.telemetry_history)
 
     # --- Routing & Gateway Management ---
     @app.get("/api/v1/routes", response_model=list[RoutingRule])
@@ -509,7 +678,7 @@ def create_app(
         body: GatewayTokenCreate,
         app_state: AppState = Depends(get_state),
     ) -> GatewayTokenCreated:
-        return app_state.store.create_gateway_token(body.label)
+        return app_state.store.create_gateway_token(body.label, scope=body.scope)
 
     @app.delete("/api/v1/gateway/tokens/{token_id}", status_code=204)
     def revoke_token(token_id: str, app_state: AppState = Depends(get_state)) -> Response:
@@ -521,6 +690,10 @@ def create_app(
     @app.get("/api/v1/gateway/logs", response_model=list[GatewayLogEntry])
     def list_gateway_logs(app_state: AppState = Depends(get_state)) -> list[GatewayLogEntry]:
         return app_state.store.list_gateway_logs()
+
+    @app.get("/api/v1/gateway/stats", response_model=GatewayStats)
+    def get_gateway_stats(app_state: AppState = Depends(get_state)) -> GatewayStats:
+        return app_state.store.compute_gateway_stats(app_state.settings.rate_limit_rpm)
 
     # --- OpenAI-compatible Local API Gateway (/v1/*) ---
     @app.get("/v1/models", dependencies=[Depends(verify_gateway_auth)])
@@ -544,13 +717,13 @@ def create_app(
                 )
         return {"object": "list", "data": data}
 
-    @app.post("/v1/chat/completions", dependencies=[Depends(verify_gateway_auth)])
+    @app.post("/v1/chat/completions", dependencies=[Depends(verify_inference_auth)])
     async def openai_chat_completions(
         request: Request,
         response: Response,
         app_state: AppState = Depends(get_state),
     ) -> Any:
-        app_state.record_gateway_hit()
+        app_state.record_inference_hit()
         t0 = time.perf_counter()
         try:
             payload = await request.json()
@@ -790,13 +963,18 @@ def create_app(
             },
         }
 
-    @app.post("/v1/embeddings", dependencies=[Depends(verify_gateway_auth)])
+    @app.post("/v1/embeddings", dependencies=[Depends(verify_inference_auth)])
     async def openai_embeddings(
         request: Request,
         app_state: AppState = Depends(get_state),
     ) -> dict[str, Any]:
-        app_state.record_gateway_hit()
-        payload = await request.json()
+        app_state.record_inference_hit()
+        try:
+            payload = await request.json()
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail="Request body must be valid JSON.") from exc
+        if not isinstance(payload, dict):
+            raise HTTPException(status_code=400, detail="JSON body must be an object.")
         input_val = payload.get("input")
         if not input_val:
             raise HTTPException(status_code=400, detail="'input' field is required.")

@@ -8,6 +8,9 @@ export type FitTier =
   | "hybrid_offload"
   | "cpu_only_slow"
   | "incompatible";
+export type KVQuantType = "FP16" | "Q8_0" | "Q4_0";
+export type TokenScope = "inference" | "read" | "admin";
+export type EvaluatorType = "contains_all" | "json_keys" | "regex_match" | "python_ast";
 
 export interface CpuInfo {
   model: string;
@@ -147,6 +150,7 @@ export interface FitRequest {
   modality: "text" | "vision" | "embeddings";
   latency_preference: LatencyPreference;
   privacy_preference: PrivacyPreference;
+  kv_quant?: KVQuantType;
 }
 
 export interface MemoryBreakdown {
@@ -212,6 +216,8 @@ export interface BenchmarkSuiteInfo {
   description: string;
   case_count: number;
   evaluation_method: string;
+  is_custom?: boolean;
+  evaluator_type?: EvaluatorType | null;
 }
 
 export interface BenchmarkCaseResult {
@@ -341,6 +347,7 @@ export interface GatewayTokenPublic {
   token_id: string;
   label: string;
   prefix: string;
+  scope: TokenScope;
   created_at: string;
   last_used_at: string | null;
 }
@@ -373,4 +380,43 @@ export interface AppSettings {
   is_loopback: boolean;
   host: string;
   port: number;
+}
+
+export interface CustomRuntimeConfig {
+  runtime_id: string;
+  display_name: string;
+  endpoint: string;
+  supported_quantizations: string[];
+  created_at: string;
+}
+
+export interface GGUFInspectResponse {
+  file_path: string;
+  file_size_bytes: number;
+  sha256: string;
+  magic: string;
+  version: number;
+  tensor_count: number;
+  metadata_kv_count: number;
+  valid_gguf: boolean;
+}
+
+export interface TelemetryHistoryPoint {
+  captured_at: string;
+  cpu_percent: number;
+  ram_used_gb: number;
+  ram_total_gb: number;
+  gpu_utilization_pct: number | null;
+}
+
+export interface GatewayStats {
+  total_requests: number;
+  real_requests: number;
+  simulated_requests: number;
+  blocked_requests: number;
+  error_requests: number;
+  p50_latency_ms: number;
+  p95_latency_ms: number;
+  rate_limit_rpm: number;
+  by_runtime: Record<string, number>;
 }

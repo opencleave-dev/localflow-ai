@@ -24,16 +24,19 @@ import type {
   AppSettings,
   BenchmarkRun,
   BenchmarkSuiteInfo,
+  CustomRuntimeConfig,
   DownloadJob,
   FitRecommendation,
   GatewayConfigPublic,
   GatewayLogEntry,
+  GatewayStats,
   GatewayTokenPublic,
   HardwareProfile,
   ModelCatalogEntry,
   RoutingRule,
   RuntimeStatus,
   TaskType,
+  TelemetryHistoryPoint,
   TelemetrySnapshot,
 } from "./types";
 
@@ -64,6 +67,9 @@ export function App() {
   const [suites, setSuites] = useState<BenchmarkSuiteInfo[]>([]);
   const [benchmarks, setBenchmarks] = useState<BenchmarkRun[]>([]);
   const [telemetry, setTelemetry] = useState<TelemetrySnapshot | null>(null);
+  const [telemetryHistory, setTelemetryHistory] = useState<TelemetryHistoryPoint[]>([]);
+  const [customRuntimes, setCustomRuntimes] = useState<CustomRuntimeConfig[]>([]);
+  const [gatewayStats, setGatewayStats] = useState<GatewayStats | null>(null);
   const [rules, setRules] = useState<RoutingRule[]>([]);
   const [tokens, setTokens] = useState<GatewayTokenPublic[]>([]);
   const [logs, setLogs] = useState<GatewayLogEntry[]>([]);
@@ -85,43 +91,52 @@ export function App() {
         s,
         profs,
         rts,
+        customRts,
         cat,
         dls,
         suiteList,
         benchRuns,
         tel,
+        telHist,
         routeList,
         tokList,
         logList,
         gwCfg,
+        gwStats,
       ] = await Promise.all([
         api.getSettings(),
         api.listHardwareProfiles(),
         api.listRuntimes(),
+        api.listCustomRuntimes(),
         api.listCatalog(),
         api.listDownloads(),
         api.listBenchmarkSuites(),
         api.listBenchmarks(),
         api.getTelemetry(),
+        api.getTelemetryHistory(),
         api.listRoutes(),
         api.listTokens(),
         api.listGatewayLogs(),
         api.getGatewayConfig(),
+        api.getGatewayStats(),
       ]);
       const activeHw = await api.getHardware(s.active_profile_id, refreshHost);
       setSettings(s);
       setProfiles(profs);
       setHardware(activeHw);
       setRuntimes(rts);
+      setCustomRuntimes(customRts);
       setCatalog(cat);
       setDownloads(dls);
       setSuites(suiteList);
       setBenchmarks(benchRuns);
       setTelemetry(tel);
+      setTelemetryHistory(telHist);
       setRules(routeList);
       setTokens(tokList);
       setLogs(logList);
       setGatewayConfig(gwCfg);
+      setGatewayStats(gwStats);
       setError(null);
     } catch (err) {
       setError(err instanceof Error ? err.message : "Unable to connect to LocalFlow backend.");
@@ -150,7 +165,12 @@ export function App() {
     if (activeTab !== "overview" || loading || error) return;
     const timer = window.setInterval(async () => {
       try {
-        setTelemetry(await api.getTelemetry());
+        const [nextTel, nextHist] = await Promise.all([
+          api.getTelemetry(),
+          api.getTelemetryHistory(),
+        ]);
+        setTelemetry(nextTel);
+        setTelemetryHistory(nextHist);
       } catch {
         // ignore transient poll hiccups; explicit refresh handles error display
       }
@@ -234,8 +254,8 @@ export function App() {
             <div>
               <div className="flex items-center gap-2">
                 <span className="font-semibold tracking-tight text-white">LocalFlow AI</span>
-                <span className="text-[11px] font-mono px-1.5 py-0.5 rounded bg-obsidian-800 border border-obsidian-700 text-slate-400">
-                  v0.1
+                <span className="text-[11px] font-mono px-1.5 py-0.5 rounded bg-obsidian-800 border border-obsidian-700 text-emerald-300">
+                  v0.2
                 </span>
               </div>
               <p className="text-[11px] text-slate-400 hidden sm:block">
@@ -349,8 +369,10 @@ export function App() {
                   hardware={hardware}
                   runtimes={runtimes}
                   telemetry={telemetry}
+                  telemetryHistory={telemetryHistory}
                   benchmarks={benchmarks}
                   gatewayConfig={gatewayConfig}
+                  gatewayStats={gatewayStats}
                   onRefresh={() => loadAll(true)}
                   onNavigate={(tab) => setActiveTab(tab as NavKey)}
                 />
@@ -359,7 +381,9 @@ export function App() {
                 <HardwareRuntimesView
                   hardware={hardware}
                   runtimes={runtimes}
+                  customRuntimes={customRuntimes}
                   onRefresh={() => loadAll(true)}
+                  onToast={showToast}
                 />
               )}
               {activeTab === "catalog" && (
@@ -390,7 +414,14 @@ export function App() {
                   suites={suites}
                   runs={benchmarks}
                   preset={benchmarkPreset}
-                  onRefreshRuns={async () => setBenchmarks(await api.listBenchmarks())}
+                  onRefreshRuns={async () => {
+                    const [runsNext, suitesNext] = await Promise.all([
+                      api.listBenchmarks(),
+                      api.listBenchmarkSuites(),
+                    ]);
+                    setBenchmarks(runsNext);
+                    setSuites(suitesNext);
+                  }}
                   onToast={showToast}
                 />
               )}
@@ -400,6 +431,7 @@ export function App() {
                   tokens={tokens}
                   logs={logs}
                   config={gatewayConfig}
+                  stats={gatewayStats}
                   requireLocalhostAuth={settings?.require_gateway_auth_on_localhost ?? false}
                   onRefresh={() => loadAll(false)}
                   onToast={showToast}

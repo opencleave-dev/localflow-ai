@@ -5,6 +5,7 @@ import type {
   FitRecommendation,
   FitResponse,
   HardwareProfile,
+  KVQuantType,
   LatencyPreference,
   PrivacyPreference,
   TaskType,
@@ -29,6 +30,7 @@ export function AdvisorView({
   const [modality, setModality] = useState<"text" | "vision" | "embeddings">("text");
   const [latency, setLatency] = useState<LatencyPreference>("balanced");
   const [privacy, setPrivacy] = useState<PrivacyPreference>("strict_local");
+  const [kvQuant, setKvQuant] = useState<KVQuantType>("FP16");
   const [result, setResult] = useState<FitResponse | null>(null);
   const [loading, setLoading] = useState(false);
   const [expandedId, setExpandedId] = useState<string | null>(null);
@@ -43,6 +45,7 @@ export function AdvisorView({
         modality,
         latency_preference: latency,
         privacy_preference: privacy,
+        kv_quant: kvQuant,
       });
       setResult(resp);
       setExpandedId(resp.recommendations[0]?.model_id ?? null);
@@ -64,7 +67,7 @@ export function AdvisorView({
       </div>
 
       {/* Controls */}
-      <div className="rounded-xl border border-obsidian-700 bg-obsidian-900/90 p-5 grid grid-cols-1 md:grid-cols-5 gap-4 items-end">
+      <div className="rounded-xl border border-obsidian-700 bg-obsidian-900/90 p-5 grid grid-cols-1 md:grid-cols-6 gap-4 items-end">
         <div>
           <label className="block text-xs font-mono text-slate-400 mb-1.5">Task</label>
           <select
@@ -128,6 +131,20 @@ export function AdvisorView({
           >
             <option value="strict_local">Strict Local Only</option>
             <option value="lan_allowed">Local + Authenticated LAN</option>
+          </select>
+        </div>
+
+        <div>
+          <label className="block text-xs font-mono text-slate-400 mb-1.5">KV-Cache Precision</label>
+          <select
+            value={kvQuant}
+            onChange={(e) => setKvQuant(e.target.value as KVQuantType)}
+            aria-label="KV-Cache Precision"
+            className="w-full px-3 py-2 rounded-lg bg-obsidian-950 border border-obsidian-700 text-sm font-mono text-white"
+          >
+            <option value="FP16">FP16 (Default)</option>
+            <option value="Q8_0">Q8_0 (-50% KV)</option>
+            <option value="Q4_0">Q4_0 (-75% KV)</option>
           </select>
         </div>
 

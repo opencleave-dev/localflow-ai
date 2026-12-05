@@ -1,14 +1,43 @@
-import { Download, RefreshCw, Terminal } from "lucide-react";
-import type { HardwareProfile, RuntimeStatus } from "../types";
+import { useState } from "react";
+import { Download, Plus, RefreshCw, Terminal, Trash2 } from "lucide-react";
+import { api } from "../api";
+import type { CustomRuntimeConfig, HardwareProfile, RuntimeStatus } from "../types";
 import { ModeBadge, ProvenanceBadge, RuntimeStatusPill } from "./StatusBadge";
 
 interface HardwareRuntimesViewProps {
   hardware: HardwareProfile;
   runtimes: RuntimeStatus[];
+  customRuntimes: CustomRuntimeConfig[];
   onRefresh: () => void;
+  onToast: (msg: string, tone?: "ok" | "error") => void;
 }
 
-export function HardwareRuntimesView({ hardware, runtimes, onRefresh }: HardwareRuntimesViewProps) {
+export function HardwareRuntimesView({
+  hardware,
+  runtimes,
+  customRuntimes,
+  onRefresh,
+  onToast,
+}: HardwareRuntimesViewProps) {
+  const [customId, setCustomId] = useState("");
+  const [customName, setCustomName] = useState("");
+  const [customEndpoint, setCustomEndpoint] = useState("http://127.0.0.1:5000");
+
+  const handleAddCustomRuntime = async () => {
+    try {
+      await api.createCustomRuntime({
+        runtime_id: customId.trim(),
+        display_name: customName.trim(),
+        endpoint: customEndpoint.trim(),
+      });
+      setCustomId("");
+      setCustomName("");
+      onToast("Registered custom OpenAI-compatible runtime.");
+      onRefresh();
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : "Failed to register custom runtime", "error");
+    }
+  };
   const exportHardwareJson = () => {
     const blob = new Blob([JSON.stringify(hardware, null, 2)], { type: "application/json" });
     const url = URL.createObjectURL(blob);
@@ -231,6 +260,74 @@ export function HardwareRuntimesView({ hardware, runtimes, onRefresh }: Hardware
               ))}
             </div>
           ))}
+        </div>
+
+        {/* Custom Local OpenAI-Compatible Runtime Registration */}
+        <div className="rounded-xl border border-obsidian-700 bg-obsidian-950/70 p-4 space-y-3">
+          <div>
+            <h3 className="text-sm font-semibold text-white">Register Custom Local OpenAI Endpoint</h3>
+            <p className="text-xs text-slate-400">
+              Connect tabbyAPI, koboldcpp, SGLang, or LocalAI instances running locally without editing code.
+            </p>
+          </div>
+          <div className="grid grid-cols-1 md:grid-cols-4 gap-2.5">
+            <input
+              type="text"
+              value={customId}
+              onChange={(e) => setCustomId(e.target.value)}
+              placeholder="id (e.g. tabby)"
+              aria-label="Custom runtime ID"
+              className="px-3 py-2 rounded-lg bg-obsidian-900 border border-obsidian-700 text-xs font-mono text-white"
+            />
+            <input
+              type="text"
+              value={customName}
+              onChange={(e) => setCustomName(e.target.value)}
+              placeholder="Display name (e.g. TabbyAPI)"
+              aria-label="Custom runtime display name"
+              className="px-3 py-2 rounded-lg bg-obsidian-900 border border-obsidian-700 text-xs text-white"
+            />
+            <input
+              type="text"
+              value={customEndpoint}
+              onChange={(e) => setCustomEndpoint(e.target.value)}
+              placeholder="http://127.0.0.1:5000"
+              aria-label="Custom runtime endpoint"
+              className="px-3 py-2 rounded-lg bg-obsidian-900 border border-obsidian-700 text-xs font-mono text-white"
+            />
+            <button
+              onClick={handleAddCustomRuntime}
+              className="inline-flex items-center justify-center gap-1.5 px-3 py-2 rounded-lg bg-emerald-500/20 hover:bg-emerald-500/30 border border-emerald-500/40 text-xs font-medium text-emerald-300"
+            >
+              <Plus className="w-3.5 h-3.5" /> Add Custom Runtime
+            </button>
+          </div>
+          {customRuntimes.length > 0 && (
+            <div className="space-y-1.5 pt-1">
+              {customRuntimes.map((crt) => (
+                <div
+                  key={crt.runtime_id}
+                  className="flex items-center justify-between rounded border border-obsidian-800 bg-obsidian-900/70 px-3 py-1.5 text-xs font-mono"
+                >
+                  <span>
+                    <strong className="text-white">{crt.display_name}</strong> ({crt.runtime_id}) ·{" "}
+                    <span className="text-slate-400">{crt.endpoint}</span>
+                  </span>
+                  <button
+                    onClick={async () => {
+                      await api.deleteCustomRuntime(crt.runtime_id);
+                      onToast(`Removed custom runtime ${crt.runtime_id}.`);
+                      onRefresh();
+                    }}
+                    aria-label={`Remove custom runtime ${crt.runtime_id}`}
+                    className="text-rose-300 hover:text-rose-200 inline-flex items-center gap-1"
+                  >
+                    <Trash2 className="w-3.5 h-3.5" /> Remove
+                  </button>
+                </div>
+              ))}
+            </div>
+          )}
         </div>
       </div>
     </div>

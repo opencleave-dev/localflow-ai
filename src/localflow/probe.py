@@ -79,6 +79,54 @@ def _parse_nvidia_smi(output: str) -> list[GpuDevice]:
     return gpus
 
 
+def _parse_rocm_smi(output: str) -> list[GpuDevice]:
+    if not output:
+        return []
+    try:
+        parsed = json.loads(output)
+    except json.JSONDecodeError:
+        return []
+    if not isinstance(parsed, dict):
+        return []
+    gpus: list[GpuDevice] = []
+    for idx, (card_key, card_data) in enumerate(sorted(parsed.items())):
+        if not isinstance(card_data, dict):
+            continue
+        series = str(card_data.get("Card Series") or "").strip()
+        model = str(card_data.get("Card Model") or "").strip()
+        name = series if series and series != "N/A" else f"AMD ROCm GPU ({model or card_key})"
+        gfx = str(card_data.get("GFX Version") or "").strip() or None
+        raw_total = card_data.get("VRAM Total Memory (B)")
+        raw_used = card_data.get("VRAM Total Used Memory (B)")
+        vram_total_mb: int | None = None
+        vram_free_mb: int | None = None
+        vram_source: str = "unavailable"
+        try:
+            if raw_total is not None:
+                vram_total_mb = int(int(str(raw_total)) // (1024 * 1024))
+                vram_source = "detected"
+                if raw_used is not None:
+                    used_mb = int(int(str(raw_used)) // (1024 * 1024))
+                    vram_free_mb = max(0, vram_total_mb - used_mb)
+        except ValueError:
+            pass
+        gpus.append(
+            GpuDevice(
+                index=idx,
+                name=name,
+                vendor="amd",
+                device_type="discrete",
+                vram_total_mb=vram_total_mb,
+                vram_free_mb=vram_free_mb,
+                vram_source=vram_source,  # type: ignore[arg-type]
+                compute_capability=gfx,
+                backend_support=["rocm", "vulkan"],
+                notes=["Detected via AMD rocm-smi query."],
+            )
+        )
+    return gpus
+
+
 def _parse_windows_video_controllers(output: str) -> list[GpuDevice]:
     if not output:
         return []
@@ -164,6 +212,7 @@ def _detect_runtime_binaries() -> dict[str, str | None]:
         "llama_cli": ["llama-cli", "llama-cli.exe"],
         "lmstudio": ["lms"],
         "vllm": ["vllm"],
+        "mlx_lm": ["mlx_lm.server"],
     }
     found: dict[str, str | None] = {}
     local_app_data = os.environ.get("LOCALAPPDATA", "")
@@ -279,6 +328,15 @@ def probe_host(
         if gpus:
             accelerators.append("cuda")
             vram_accuracy_note = "NVIDIA VRAM reported directly by nvidia-smi."
+
+    # 1b. Try AMD ROCm SMI for verified discrete Radeon/Instinct VRAM
+    if not gpus:
+        rocm_code, rocm_out = exec_cmd(["rocm-smi", "--showmeminfo", "vram", "--showuse", "--json"])
+        if rocm_code == 0 and rocm_out:
+            gpus = _parse_rocm_smi(rocm_out)
+            if gpus:
+                accelerators.append("rocm")
+                vram_accuracy_note = "AMD VRAM reported directly by rocm-smi."
 
     # 2. Apple Silicon unified memory
     if not gpus and sys_name == "Darwin" and machine.lower() in {"arm64", "aarch64"}:
@@ -577,6 +635,50 @@ def get_synthetic_profiles() -> list[HardwareProfile]:
             total_vram_gb=4.0,
             vram_accuracy_note="Synthetic 4 GB low-VRAM constraint profile.",
             warnings=["Synthetic constrained edge profile active — large models will not fit."],
+        ),
+        HardwareProfile(
+            profile_id="synthetic-rx7900xtx-24",
+            label="Synthetic · Linux Workstation (AMD RX 7900 XTX 24 GB ROCm)",
+            is_synthetic=True,
+            probed_at=now,
+            os_name="Linux",
+            os_version="6.8.0-rocm (Synthetic)",
+            platform_machine="x86_64",
+            cpu=CpuInfo(
+                model="AMD Ryzen 9 7900X",
+                architecture="x86_64",
+                physical_cores=12,
+                logical_cores=24,
+                max_clock_mhz=5600.0,
+                simd_features=["avx2", "avx512"],
+                source="synthetic",
+            ),
+            memory=MemoryInfo(
+                total_ram_gb=64.0,
+                available_ram_gb=56.0,
+                unified_memory=False,
+                source="synthetic",
+            ),
+            gpus=[
+                GpuDevice(
+                    index=0,
+                    name="AMD Radeon RX 7900 XTX",
+                    vendor="amd",
+                    device_type="discrete",
+                    vram_total_mb=24576,
+                    vram_free_mb=23800,
+                    vram_source="synthetic",
+                    compute_capability="gfx1100",
+                    backend_support=["rocm", "vulkan"],
+                    notes=["Synthetic AMD ROCm 24 GB VRAM reference profile."],
+                )
+            ],
+            disk=DiskInfo(path="/", total_gb=2000.0, free_gb=1100.0, source="synthetic"),
+            accelerators=["cpu", "rocm", "vulkan"],
+            runtime_binaries={"ollama": "synthetic", "llama_server": "synthetic", "vllm": "synthetic"},
+            total_vram_gb=24.0,
+            vram_accuracy_note="Synthetic AMD ROCm 24 GB VRAM reference profile.",
+            warnings=["Synthetic AMD ROCm profile active — not measured from your physical host."],
         ),
     ]
 

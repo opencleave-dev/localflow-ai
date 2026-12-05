@@ -15,8 +15,16 @@ from localflow.advisor import recommend_models
 from localflow.api import create_app
 from localflow.benchmark import run_benchmark_suite
 from localflow.config import Settings
+from localflow.gguf import GGUFValidationError, inspect_gguf_file
 from localflow.probe import get_profile_by_id, probe_host
-from localflow.schemas import FitRequest, LatencyPreference, PrivacyPreference, TaskType
+from localflow.schemas import (
+    FitRequest,
+    KVQuantType,
+    LatencyPreference,
+    PrivacyPreference,
+    TaskType,
+    TokenScope,
+)
 from localflow.storage import LocalFlowStore
 
 app = typer.Typer(
@@ -115,6 +123,7 @@ def cmd_advise(
     context: int = typer.Option(8192, "--context"),
     latency: LatencyPreference = typer.Option("balanced", "--latency"),
     privacy: PrivacyPreference = typer.Option("strict_local", "--privacy"),
+    kv_quant: KVQuantType = typer.Option("FP16", "--kv-quant"),
     profile: str | None = typer.Option(None, "--profile"),
     json_output: bool = typer.Option(False, "--json"),
 ) -> None:
@@ -130,6 +139,7 @@ def cmd_advise(
             context_tokens=context,
             latency_preference=latency,
             privacy_preference=privacy,
+            kv_quant=kv_quant,
         ),
     )
     if json_output:
@@ -199,14 +209,39 @@ def cmd_bench(
 
 
 @token_app.command("create")
-def cmd_token_create(label: str = typer.Option("cli-client", "--label")) -> None:
+def cmd_token_create(
+    label: str = typer.Option("cli-client", "--label"),
+    scope: TokenScope = typer.Option("inference", "--scope"),
+) -> None:
     """Create a new gateway Bearer token (printed once)."""
     cfg = Settings()
     cfg.ensure_directories()
     store = LocalFlowStore(cfg.db_path)
-    created = store.create_gateway_token(label)
-    console.print(f"[green]Token created[/green] id={created.token_id} prefix={created.prefix}")
+    created = store.create_gateway_token(label, scope=scope)
+    console.print(
+        f"[green]Token created[/green] id={created.token_id} prefix={created.prefix} scope={created.scope}"
+    )
     console.print(f"Plaintext token (save now, shown once): [bold]{created.plaintext_token}[/bold]")
+
+
+@app.command("inspect-gguf")
+def cmd_inspect_gguf(
+    file_path: str = typer.Argument(..., help="Path to a local .gguf file to verify."),
+    json_output: bool = typer.Option(False, "--json"),
+) -> None:
+    """Inspect a local GGUF binary header, tensor count, KV metadata count, and SHA-256."""
+    try:
+        info = inspect_gguf_file(file_path)
+    except GGUFValidationError as exc:
+        console.print(f"[red]Error:[/red] {exc}")
+        raise typer.Exit(code=1) from exc
+    if json_output:
+        typer.echo(info.model_dump_json(indent=2))
+        return
+    console.print(
+        f"GGUF valid=[bold]{info.valid_gguf}[/bold] magic={info.magic} version={info.version} "
+        f"tensors={info.tensor_count} kv={info.metadata_kv_count} sha256={info.sha256}"
+    )
 
 
 @app.command("doctor")

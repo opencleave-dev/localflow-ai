@@ -2,6 +2,18 @@
 
 All notable changes to LocalFlow AI are documented in this file.
 
+## [0.2.0] - 2026-12-05
+
+### Added
+- **AMD ROCm Support (`localflow.probe`, `localflow.monitor`)**: Added `rocm-smi --showmeminfo vram --showuse --json` GPU discovery and live VRAM/utilization telemetry, plus the synthetic `synthetic-rx7900xtx-24` hardware profile.
+- **Apple MLX & Custom OpenAI Runtimes (`localflow.adapters`, `localflow.api`)**: Added `MLXServerAdapter` (`mlx_lm.server`) and SQLite-persisted user-registered local OpenAI-compatible runtimes (`GenericOpenAIAdapter`, `GET/POST/DELETE /api/v1/runtimes/custom`).
+- **True Multi-Adapter Streaming (`localflow.adapters`)**: Added NDJSON streaming to `OllamaAdapter` and real SSE streaming across `LlamaCppAdapter`, `LMStudioAdapter`, `VLLMAdapter`, `MLXServerAdapter`, and `GenericOpenAIAdapter`.
+- **KV-Cache Precision Advisor (`localflow.advisor`, `localflow.cli`)**: Added `kv_quant` (`FP16`, `Q8_0`, `Q4_0`) modeling across API and `--kv-quant` CLI with explicit accuracy/memory trade-off notes.
+- **Pure-Python GGUF Inspector (`localflow.gguf`, `localflow.cli`)**: Added zero-dependency 24-byte header validation, version/tensor/KV count reporting, streaming SHA-256 verification, and path-traversal guards (`POST /api/v1/catalog/inspect-gguf`, `localflow inspect-gguf`).
+- **Resumable Range Downloads (`localflow.downloads`)**: Added HTTP `Range: bytes=<offset>-` and `206 Partial Content` `.part` resumption preserving streaming SHA-256 verification.
+- **Custom Benchmark Suites & Gateway Controls (`localflow.benchmark`, `localflow.storage`, `localflow.api`)**: Added SQLite-persisted custom deterministic benchmark suites (`POST/DELETE /api/v1/benchmarks/suites`), telemetry history ring buffer (`GET /api/v1/telemetry/history`), sliding-window RPM rate limiting (`429` + `Retry-After`), scoped Bearer tokens (`inference`, `read`, `admin`), and gateway `p50`/`p95` latency analytics (`GET /api/v1/gateway/stats`).
+- **Cockpit V2 UI (`frontend/`)**: Added live CPU/RAM SVG sparklines, custom runtime registration, KV-cache selector, GGUF header inspector, Custom Benchmark Suite Builder (with create & delete), and live SSE streaming Gateway Playground.
+
 ## [0.1.1] - 2026-12-05
 
 ### Improved

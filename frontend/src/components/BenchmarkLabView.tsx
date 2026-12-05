@@ -1,12 +1,14 @@
 import { Fragment, useEffect, useState } from "react";
-import { AlertTriangle, BarChart3, ChevronDown, ChevronUp, Download, Play, Trash2 } from "lucide-react";
+import { AlertTriangle, BarChart3, ChevronDown, ChevronUp, Download, Play, Plus, Trash2 } from "lucide-react";
 import { api } from "../api";
 import type {
   BenchmarkComparison,
   BenchmarkRun,
   BenchmarkSuiteInfo,
+  EvaluatorType,
   HardwareProfile,
   RuntimeStatus,
+  TaskType,
 } from "../types";
 import { ModeBadge } from "./StatusBadge";
 
@@ -39,6 +41,50 @@ export function BenchmarkLabView({
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
   const [comparison, setComparison] = useState<BenchmarkComparison | null>(null);
   const [expandedRunId, setExpandedRunId] = useState<string | null>(null);
+  const [showSuiteBuilder, setShowSuiteBuilder] = useState(false);
+  const [customSuiteId, setCustomSuiteId] = useState("");
+  const [customSuiteName, setCustomSuiteName] = useState("");
+  const [customSuiteTask, setCustomSuiteTask] = useState<TaskType>("coding");
+  const [customSuitePrompt, setCustomSuitePrompt] = useState("");
+  const [customEvalType, setCustomEvalType] = useState<EvaluatorType>("contains_all");
+  const [customEvalArg, setCustomEvalArg] = useState("");
+
+  const handleCreateSuite = async () => {
+    try {
+      const created = await api.createCustomSuite({
+        suite_id: customSuiteId.trim(),
+        name: customSuiteName.trim(),
+        task: customSuiteTask,
+        description: `Custom ${customEvalType} rubric suite`,
+        prompt: customSuitePrompt.trim(),
+        evaluator_type: customEvalType,
+        evaluator_arg: customEvalArg.trim(),
+      });
+      setSuiteId(created.suite_id);
+      setCustomSuiteId("");
+      setCustomSuiteName("");
+      setCustomSuitePrompt("");
+      setCustomEvalArg("");
+      setShowSuiteBuilder(false);
+      onToast(`Saved custom suite '${created.name}'.`);
+      onRefreshRuns();
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : "Failed to save custom suite", "error");
+    }
+  };
+
+  const selectedSuite = suites.find((s) => s.suite_id === suiteId);
+
+  const handleDeleteCustomSuite = async (targetSuiteId: string) => {
+    try {
+      await api.deleteCustomSuite(targetSuiteId);
+      setSuiteId(suites.find((s) => s.suite_id !== targetSuiteId)?.suite_id || "coding_python_algo");
+      onToast(`Deleted custom suite '${targetSuiteId}'.`);
+      onRefreshRuns();
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : "Failed to delete custom suite", "error");
+    }
+  };
 
   useEffect(() => {
     if (!preset) return;
@@ -109,6 +155,13 @@ export function BenchmarkLabView({
           </p>
         </div>
         <div className="flex items-center gap-2">
+          <button
+            onClick={() => setShowSuiteBuilder((prev) => !prev)}
+            className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg bg-sky-500/20 hover:bg-sky-500/30 border border-sky-500/40 text-xs text-sky-300 font-medium"
+          >
+            <Plus className="w-3.5 h-3.5" />
+            {showSuiteBuilder ? "Hide Suite Builder" : "New Custom Suite"}
+          </button>
           <a
             href="/api/v1/benchmarks/export?format=json"
             className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg bg-obsidian-800 hover:bg-obsidian-700 border border-obsidian-700 text-xs text-slate-200"
@@ -123,6 +176,77 @@ export function BenchmarkLabView({
           </a>
         </div>
       </div>
+
+      {/* Custom Suite Builder */}
+      {showSuiteBuilder && (
+        <div className="rounded-xl border border-sky-500/40 bg-obsidian-900/95 p-5 space-y-3">
+          <h2 className="text-sm font-semibold text-white">Create Custom Deterministic Benchmark Suite</h2>
+          <div className="grid grid-cols-1 md:grid-cols-4 gap-3">
+            <input
+              type="text"
+              value={customSuiteId}
+              onChange={(e) => setCustomSuiteId(e.target.value)}
+              placeholder="suite_id (e.g. sql_select)"
+              aria-label="Custom suite ID"
+              className="px-3 py-2 rounded-lg bg-obsidian-950 border border-obsidian-700 text-xs font-mono text-white"
+            />
+            <input
+              type="text"
+              value={customSuiteName}
+              onChange={(e) => setCustomSuiteName(e.target.value)}
+              placeholder="Suite name"
+              aria-label="Custom suite name"
+              className="px-3 py-2 rounded-lg bg-obsidian-950 border border-obsidian-700 text-xs text-white"
+            />
+            <select
+              value={customSuiteTask}
+              onChange={(e) => setCustomSuiteTask(e.target.value as TaskType)}
+              aria-label="Custom suite task"
+              className="px-3 py-2 rounded-lg bg-obsidian-950 border border-obsidian-700 text-xs text-white"
+            >
+              <option value="coding">coding</option>
+              <option value="chat">chat</option>
+              <option value="reasoning">reasoning</option>
+              <option value="summarization">summarization</option>
+            </select>
+            <select
+              value={customEvalType}
+              onChange={(e) => setCustomEvalType(e.target.value as EvaluatorType)}
+              aria-label="Custom evaluator type"
+              className="px-3 py-2 rounded-lg bg-obsidian-950 border border-obsidian-700 text-xs font-mono text-white"
+            >
+              <option value="contains_all">contains_all (csv terms)</option>
+              <option value="json_keys">json_keys (csv keys)</option>
+              <option value="regex_match">regex_match (regex)</option>
+              <option value="python_ast">python_ast (symbol)</option>
+            </select>
+          </div>
+          <textarea
+            rows={2}
+            value={customSuitePrompt}
+            onChange={(e) => setCustomSuitePrompt(e.target.value)}
+            placeholder="Deterministic benchmark prompt..."
+            aria-label="Custom suite prompt"
+            className="w-full px-3 py-2 rounded-lg bg-obsidian-950 border border-obsidian-700 text-xs font-mono text-white"
+          />
+          <div className="flex flex-wrap gap-3">
+            <input
+              type="text"
+              value={customEvalArg}
+              onChange={(e) => setCustomEvalArg(e.target.value)}
+              placeholder="Evaluator argument (e.g. SELECT,FROM or status,port)"
+              aria-label="Custom evaluator argument"
+              className="flex-1 px-3 py-2 rounded-lg bg-obsidian-950 border border-obsidian-700 text-xs font-mono text-white"
+            />
+            <button
+              onClick={handleCreateSuite}
+              className="px-4 py-2 rounded-lg bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-semibold text-xs"
+            >
+              Save Custom Suite
+            </button>
+          </div>
+        </div>
+      )}
 
       {/* Benchmark Launcher */}
       <div className="rounded-xl border border-obsidian-700 bg-obsidian-900/90 p-5 space-y-4">
@@ -205,9 +329,20 @@ export function BenchmarkLabView({
         </div>
 
         <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-400">
-          <span>
-            Suite evaluation: <span className="text-slate-200">{suites.find((s) => s.suite_id === suiteId)?.evaluation_method}</span>
-          </span>
+          <div className="flex flex-wrap items-center gap-3">
+            <span>
+              Suite evaluation: <span className="text-slate-200">{selectedSuite?.evaluation_method}</span>
+            </span>
+            {selectedSuite?.is_custom && (
+              <button
+                type="button"
+                onClick={() => void handleDeleteCustomSuite(selectedSuite.suite_id)}
+                className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-rose-500/15 hover:bg-rose-500/25 border border-rose-500/40 text-[11px] font-mono text-rose-300"
+              >
+                <Trash2 className="w-3 h-3" /> Delete Custom Suite
+              </button>
+            )}
+          </div>
           <label className="flex items-center gap-2 font-mono">
             Context:
             <select

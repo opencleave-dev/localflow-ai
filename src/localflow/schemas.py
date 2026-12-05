@@ -20,6 +20,9 @@ FitTier = Literal[
 ]
 ConfidenceLevel = Literal["estimated_high", "estimated_medium", "estimated_low"]
 RunMode = Literal["real", "simulated"]
+KVQuantType = Literal["FP16", "Q8_0", "Q4_0"]
+TokenScope = Literal["inference", "read", "admin"]
+EvaluatorType = Literal["contains_all", "json_keys", "regex_match", "python_ast"]
 
 
 class CpuInfo(BaseModel):
@@ -163,6 +166,7 @@ class FitRequest(BaseModel):
     modality: Literal["text", "vision", "embeddings"] = "text"
     latency_preference: LatencyPreference = "balanced"
     privacy_preference: PrivacyPreference = "strict_local"
+    kv_quant: KVQuantType = "FP16"
 
 
 class MemoryBreakdown(BaseModel):
@@ -238,6 +242,22 @@ class BenchmarkSuiteInfo(BaseModel):
     description: str
     case_count: int
     evaluation_method: str
+    is_custom: bool = False
+    evaluator_type: EvaluatorType | None = None
+
+
+class CustomBenchmarkSuiteCreate(BaseModel):
+    suite_id: str = Field(min_length=3, max_length=48, pattern=r"^[a-z0-9_-]+$")
+    name: str = Field(min_length=3, max_length=80)
+    task: TaskType = "coding"
+    description: str = Field(min_length=4, max_length=240)
+    prompt: str = Field(min_length=8, max_length=2000)
+    evaluator_type: EvaluatorType = "contains_all"
+    evaluator_arg: str = Field(default="", max_length=400)
+
+
+class CustomBenchmarkSuite(CustomBenchmarkSuiteCreate):
+    created_at: datetime
 
 
 class BenchmarkRunRequest(BaseModel):
@@ -372,12 +392,14 @@ class RouteExplainResponse(BaseModel):
 
 class GatewayTokenCreate(BaseModel):
     label: str = Field(min_length=2, max_length=60)
+    scope: TokenScope = "inference"
 
 
 class GatewayTokenPublic(BaseModel):
     token_id: str
     label: str
     prefix: str
+    scope: TokenScope = "inference"
     created_at: datetime
     last_used_at: datetime | None = None
 
@@ -416,3 +438,49 @@ class SettingsUpdateRequest(BaseModel):
     offline_mode: bool | None = None
     allow_cloud_providers: bool | None = None
     active_profile_id: str | None = None
+
+
+class CustomRuntimeCreate(BaseModel):
+    runtime_id: str = Field(min_length=2, max_length=32, pattern=r"^[a-z0-9_-]+$")
+    display_name: str = Field(min_length=2, max_length=64)
+    endpoint: str = Field(min_length=8, max_length=256)
+    supported_quantizations: list[str] = Field(default_factory=lambda: ["Q4_K_M", "Q8_0", "FP16"])
+
+
+class CustomRuntimeConfig(CustomRuntimeCreate):
+    created_at: datetime
+
+
+class GGUFInspectRequest(BaseModel):
+    file_path: str = Field(min_length=1, max_length=512)
+
+
+class GGUFInspectResponse(BaseModel):
+    file_path: str
+    file_size_bytes: int
+    sha256: str
+    magic: str
+    version: int
+    tensor_count: int
+    metadata_kv_count: int
+    valid_gguf: bool
+
+
+class TelemetryHistoryPoint(BaseModel):
+    captured_at: datetime
+    cpu_percent: float
+    ram_used_gb: float
+    ram_total_gb: float
+    gpu_utilization_pct: float | None = None
+
+
+class GatewayStats(BaseModel):
+    total_requests: int
+    real_requests: int
+    simulated_requests: int
+    blocked_requests: int
+    error_requests: int
+    p50_latency_ms: float
+    p95_latency_ms: float
+    rate_limit_rpm: int
+    by_runtime: dict[str, int] = Field(default_factory=dict)

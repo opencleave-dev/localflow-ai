@@ -19,7 +19,10 @@ Interactive OpenAPI docs: `http://127.0.0.1:8787/docs`
 | :--- | :--- | :--- |
 | `GET` | `/api/v1/hardware` | Active hardware profile (`?profile_id=...&refresh=true`) with provenance badges |
 | `GET` | `/api/v1/hardware/profiles` | Live host profile plus deterministic synthetic reference profiles |
-| `GET` | `/api/v1/runtimes` | Non-invasive discovery across Ollama, llama.cpp, LM Studio, vLLM, and Simulated Runtime |
+| `GET` | `/api/v1/runtimes` | Non-invasive discovery across Ollama, llama.cpp, LM Studio, vLLM, MLX, custom OpenAI, and Simulated Runtime |
+| `GET` | `/api/v1/runtimes/custom` | List SQLite-persisted custom local OpenAI-compatible runtime endpoints |
+| `POST` | `/api/v1/runtimes/custom` | Register a custom local OpenAI-compatible runtime (`201 Created`) |
+| `DELETE` | `/api/v1/runtimes/custom/{runtime_id}` | Unregister and remove a custom runtime from SQLite |
 
 ## 3. Model Catalog & Downloads
 
@@ -28,16 +31,19 @@ Interactive OpenAPI docs: `http://127.0.0.1:8787/docs`
 | `GET` | `/api/v1/catalog` | Filter offline catalog (`q`, `task`, `modality`, `license_id`, `runtime_id`) |
 | `GET` | `/api/v1/catalog/{model_id}` | Full catalog entry, KV dimensions, license URL, and quantization variants |
 | `GET` | `/api/v1/catalog/live/huggingface` | Query Hugging Face Hub `/api/models` (returns `403` when `offline_mode=true`) |
+| `POST` | `/api/v1/catalog/inspect-gguf` | Inspect local `.gguf` binary header, tensor/KV counts, and SHA-256 (path-confined to `models_dir`) |
 | `GET` | `/api/v1/downloads` | List queued, active, completed, failed, and cancelled download jobs |
-| `POST` | `/api/v1/downloads` | Start download with explicit `destination_dir`, verified `quant`, and `accepted_license_id` |
+| `POST` | `/api/v1/downloads` | Start download with explicit `destination_dir`, verified `quant`, and `accepted_license_id` (supports HTTP `206` Range resume) |
 | `POST` | `/api/v1/downloads/{job_id}/cancel` | Cancel active job and clean up temporary `.part` file |
 
 ## 4. Fit Advisor & Benchmark Lab
 
 | Method | Path | Description |
 | :--- | :--- | :--- |
-| `POST` | `/api/v1/advisor/recommend` | Rank catalog models for target hardware, task, context, latency, and privacy |
-| `GET` | `/api/v1/benchmarks/suites` | List deterministic prompt suites and evaluation rubrics |
+| `POST` | `/api/v1/advisor/recommend` | Rank catalog models for hardware, task, context, `kv_quant` (`FP16`/`Q8_0`/`Q4_0`), latency, and privacy |
+| `GET` | `/api/v1/benchmarks/suites` | List built-in and custom SQLite-persisted deterministic prompt suites |
+| `POST` | `/api/v1/benchmarks/suites` | Create a custom deterministic suite (`contains_all`, `json_keys`, `regex_match`, `python_ast`) |
+| `DELETE` | `/api/v1/benchmarks/suites/{suite_id}` | Delete a custom suite from SQLite (`400` if built-in, `404` if missing) |
 | `GET` | `/api/v1/benchmarks` | List persisted benchmark runs (`?run_mode=real|simulated`) |
 | `POST` | `/api/v1/benchmarks/run` | Execute reproducible benchmark suite and store metrics in SQLite |
 | `GET` | `/api/v1/benchmarks/compare` | Side-by-side comparison (`?run_ids=id1,id2`) with mixed-mode warning if real+simulated |
@@ -49,18 +55,20 @@ Interactive OpenAPI docs: `http://127.0.0.1:8787/docs`
 
 | Method | Path | Description |
 | :--- | :--- | :--- |
-| `GET` | `/api/v1/telemetry` | Host CPU/RAM/disk, active runtime models, and NVIDIA GPU metrics (`supported=false` when unavailable) |
+| `GET` | `/api/v1/telemetry` | Host CPU/RAM/disk, active runtime models, and NVIDIA/ROCm GPU metrics (`supported=false` when unavailable) |
+| `GET` | `/api/v1/telemetry/history` | In-memory 30-sample ring buffer of CPU/RAM/RPS telemetry snapshots for sparkline rendering |
 | `GET` | `/api/v1/routes` | List priority-ordered routing rules |
 | `POST` | `/api/v1/routes` | Create routing rule (`403` if `cloud_optional` while `allow_cloud_providers=false`) |
 | `PATCH` | `/api/v1/routes/{rule_id}` | Enable/disable routing rule (`?enabled=true|false`) |
 | `DELETE` | `/api/v1/routes/{rule_id}` | Delete routing rule |
 | `POST` | `/api/v1/routes/explain` | Dry-run trace explaining rule match, privacy enforcement, and fallback resolution |
 | `GET` | `/api/v1/gateway/config` | Public gateway bind host, loopback status, and auth status |
-| `POST` | `/api/v1/gateway/tokens` | Generate high-entropy `lf_...` Bearer token (stored as SHA-256 hash) |
+| `GET` | `/api/v1/gateway/stats` | Aggregated request totals (real vs simulated), `p50`/`p95` latency, and configured `rate_limit_rpm` |
+| `POST` | `/api/v1/gateway/tokens` | Generate high-entropy `lf_...` Bearer token with `scope` (`inference`, `read`, `admin`) |
 | `DELETE` | `/api/v1/gateway/tokens/{token_id}` | Revoke Bearer token |
 | `GET` | `/api/v1/gateway/logs` | Metadata-only audit log (`prompt_content_not_stored`) |
-| `GET` | `/v1/models` | OpenAI-compatible model listing across online runtimes |
-| `POST` | `/v1/chat/completions` | OpenAI-compatible chat completions (JSON + SSE streaming); returns `X-LocalFlow-*` routing headers |
+| `GET` | `/v1/models` | OpenAI-compatible model listing across online runtimes (`read` scope allowed) |
+| `POST` | `/v1/chat/completions` | OpenAI-compatible chat completions (JSON + SSE streaming); enforces inference scope & RPM rate limit (`429`) |
 | `POST` | `/v1/embeddings` | OpenAI-compatible embeddings; returns `501` if selected runtime lacks embedding support |
 
 ### Gateway Response Headers

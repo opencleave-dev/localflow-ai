@@ -30,11 +30,18 @@ class DownloadValidationError(Exception):
 class DownloadManager:
     """Manages safe, user-initiated model downloads with cancellation and SHA-256 verification."""
 
-    def __init__(self, store: LocalFlowStore, default_models_dir: Path, ollama_url: str) -> None:
+    def __init__(
+        self,
+        store: LocalFlowStore,
+        default_models_dir: Path,
+        ollama_url: str,
+        http_client: httpx.AsyncClient | None = None,
+    ) -> None:
         self.store = store
         self.default_models_dir = default_models_dir.resolve()
         self.default_models_dir.mkdir(parents=True, exist_ok=True)
         self.ollama_url = ollama_url.rstrip("/")
+        self._http_client = http_client
         self._cancel_flags: dict[str, bool] = {}
         self._tasks: dict[str, asyncio.Task[None]] = {}
 
@@ -213,27 +220,46 @@ class DownloadManager:
                 self.store.save_download_job(job)
                 return
 
-            # Direct HTTP download when download_url is present
+            # Direct HTTP download with optional HTTP 206 Range resumption when download_url is present
             if download_url:
-                async with (
-                    httpx.AsyncClient(timeout=300.0, follow_redirects=True) as client,
-                    client.stream("GET", download_url) as resp,
-                ):
-                    resp.raise_for_status()
-                    total = int(resp.headers.get("content-length") or job.total_bytes)
-                    job.total_bytes = max(total, 1)
-                    with part_path.open("wb") as handle:
-                        async for chunk in resp.aiter_bytes(chunk_size=65536):
-                            if self._cancel_flags.get(job.job_id):
-                                raise asyncio.CancelledError("Download cancelled by user.")
-                            handle.write(chunk)
-                            hasher.update(chunk)
-                            job.downloaded_bytes += len(chunk)
-                            job.progress_pct = round(
-                                min(100.0, (job.downloaded_bytes / job.total_bytes) * 100.0), 1
-                            )
-                            job.updated_at = datetime.now(UTC)
-                            self.store.save_download_job(job)
+                existing_bytes = part_path.stat().st_size if part_path.exists() else 0
+                req_headers = {"Range": f"bytes={existing_bytes}-"} if existing_bytes > 0 else {}
+                client = self._http_client or httpx.AsyncClient(timeout=300.0, follow_redirects=True)
+                close_client = self._http_client is None
+                try:
+                    async with client.stream("GET", download_url, headers=req_headers) as resp:
+                        if resp.status_code not in (200, 206):
+                            resp.raise_for_status()
+                        resumed = resp.status_code == 206 and existing_bytes > 0
+                        if resumed:
+                            with part_path.open("rb") as prev_handle:
+                                while prev_chunk := prev_handle.read(65536):
+                                    hasher.update(prev_chunk)
+                            job.downloaded_bytes = existing_bytes
+                            content_len = int(resp.headers.get("content-length") or 0)
+                            job.total_bytes = max(existing_bytes + content_len, job.total_bytes, 1)
+                            mode = "ab"
+                        else:
+                            total = int(resp.headers.get("content-length") or job.total_bytes)
+                            job.total_bytes = max(total, 1)
+                            job.downloaded_bytes = 0
+                            mode = "wb"
+
+                        with part_path.open(mode) as handle:
+                            async for chunk in resp.aiter_bytes(chunk_size=65536):
+                                if self._cancel_flags.get(job.job_id):
+                                    raise asyncio.CancelledError("Download cancelled by user.")
+                                handle.write(chunk)
+                                hasher.update(chunk)
+                                job.downloaded_bytes += len(chunk)
+                                job.progress_pct = round(
+                                    min(100.0, (job.downloaded_bytes / job.total_bytes) * 100.0), 1
+                                )
+                                job.updated_at = datetime.now(UTC)
+                                self.store.save_download_job(job)
+                finally:
+                    if close_client:
+                        await client.aclose()
                 job.status = "verifying"
                 actual_hash = hasher.hexdigest()
                 job.sha256_actual = actual_hash

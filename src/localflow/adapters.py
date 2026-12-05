@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import json
 import time
 from abc import ABC, abstractmethod
 from collections.abc import AsyncIterator
@@ -30,6 +31,36 @@ class RuntimeAdapterError(Exception):
 
 class CapabilityNotSupportedError(RuntimeAdapterError):
     """Raised when a selected runtime does not support a requested endpoint/capability."""
+
+
+async def _stream_openai_sse(
+    client: httpx.AsyncClient,
+    url: str,
+    payload: dict[str, Any],
+    headers: dict[str, str] | None = None,
+) -> AsyncIterator[dict[str, Any]]:
+    """Shared SSE streaming parser for OpenAI-compatible /v1/chat/completions backends."""
+    async with client.stream("POST", url, headers=headers or {}, json=payload) as resp:
+        if resp.status_code != 200:
+            body = await resp.aread()
+            raise RuntimeAdapterError(
+                f"Upstream streaming failed ({resp.status_code}): {body.decode('utf-8', 'replace')}"
+            )
+        async for line in resp.aiter_lines():
+            trimmed = line.strip()
+            if not trimmed or not trimmed.startswith("data:"):
+                continue
+            raw_data = trimmed[5:].strip()
+            if raw_data == "[DONE]":
+                break
+            try:
+                chunk = json.loads(raw_data)
+            except json.JSONDecodeError:
+                continue
+            choice = (chunk.get("choices") or [{}])[0]
+            delta = (choice.get("delta") or {}).get("content")
+            if delta:
+                yield {"delta": str(delta), "finish_reason": choice.get("finish_reason")}
 
 
 class RuntimeAdapter(ABC):
@@ -76,6 +107,37 @@ class RuntimeAdapter(ABC):
             "usage": result.get("usage", {}),
             "timings": result.get("timings", {}),
         }
+
+    async def _stream_openai_endpoint(
+        self,
+        client: httpx.AsyncClient,
+        close_after: bool,
+        url: str,
+        model: str,
+        messages: list[dict[str, Any]],
+        max_tokens: int,
+        temperature: float,
+        headers: dict[str, str] | None = None,
+    ) -> AsyncIterator[dict[str, Any]]:
+        try:
+            async for chunk in _stream_openai_sse(
+                client=client,
+                url=url,
+                headers=headers,
+                payload={
+                    "model": model,
+                    "messages": messages,
+                    "max_tokens": max_tokens,
+                    "temperature": temperature,
+                    "stream": True,
+                },
+            ):
+                yield chunk
+        except httpx.HTTPError as exc:
+            raise RuntimeAdapterError(f"{self.display_name} streaming failed: {exc}") from exc
+        finally:
+            if close_after:
+                await client.aclose()
 
     async def create_embedding(self, model: str, input_text: str | list[str]) -> dict[str, Any]:
         raise CapabilityNotSupportedError(
@@ -262,6 +324,43 @@ class OllamaAdapter(RuntimeAdapter):
             }
         except httpx.HTTPError as exc:
             raise RuntimeAdapterError(f"Ollama request failed: {exc}") from exc
+        finally:
+            if close_after:
+                await client.aclose()
+
+    async def stream_chat_completion(
+        self,
+        model: str,
+        messages: list[dict[str, Any]],
+        max_tokens: int = 256,
+        temperature: float = 0.0,
+    ) -> AsyncIterator[dict[str, Any]]:
+        close_after = self._client is None
+        client = self._make_client(timeout=120.0)
+        try:
+            async with client.stream(
+                "POST",
+                f"{self.endpoint}/api/chat",
+                json={
+                    "model": model,
+                    "messages": messages,
+                    "stream": True,
+                    "options": {"num_predict": max_tokens, "temperature": temperature},
+                },
+            ) as resp:
+                if resp.status_code != 200:
+                    raise RuntimeAdapterError(f"Ollama streaming failed ({resp.status_code})")
+                async for line in resp.aiter_lines():
+                    if not line.strip():
+                        continue
+                    data = json.loads(line)
+                    piece = str((data.get("message") or {}).get("content", ""))
+                    if piece:
+                        yield {"delta": piece, "finish_reason": None}
+                    if data.get("done"):
+                        break
+        except httpx.HTTPError as exc:
+            raise RuntimeAdapterError(f"Ollama streaming request failed: {exc}") from exc
         finally:
             if close_after:
                 await client.aclose()
@@ -463,6 +562,25 @@ class LlamaCppAdapter(RuntimeAdapter):
             if close_after:
                 await client.aclose()
 
+    async def stream_chat_completion(
+        self,
+        model: str,
+        messages: list[dict[str, Any]],
+        max_tokens: int = 256,
+        temperature: float = 0.0,
+    ) -> AsyncIterator[dict[str, Any]]:
+        client = self._make_client(timeout=120.0)
+        async for chunk in self._stream_openai_endpoint(
+            client=client,
+            close_after=self._client is None,
+            url=f"{self.endpoint}/v1/chat/completions",
+            model=model,
+            messages=messages,
+            max_tokens=max_tokens,
+            temperature=temperature,
+        ):
+            yield chunk
+
 
 class LMStudioAdapter(RuntimeAdapter):
     """Adapter for LM Studio local server (/api/v1/models, /api/v0/models, /v1/models)."""
@@ -633,6 +751,26 @@ class LMStudioAdapter(RuntimeAdapter):
             if close_after:
                 await client.aclose()
 
+    async def stream_chat_completion(
+        self,
+        model: str,
+        messages: list[dict[str, Any]],
+        max_tokens: int = 256,
+        temperature: float = 0.0,
+    ) -> AsyncIterator[dict[str, Any]]:
+        client = self._make_client(timeout=120.0)
+        async for chunk in self._stream_openai_endpoint(
+            client=client,
+            close_after=self._client is None,
+            url=f"{self.endpoint}/v1/chat/completions",
+            model=model,
+            messages=messages,
+            max_tokens=max_tokens,
+            temperature=temperature,
+            headers=self._headers(),
+        ):
+            yield chunk
+
 
 class VLLMAdapter(RuntimeAdapter):
     """Adapter for vLLM OpenAI-compatible server (/health, /version, /v1/models)."""
@@ -788,6 +926,25 @@ class VLLMAdapter(RuntimeAdapter):
         finally:
             if close_after:
                 await client.aclose()
+
+    async def stream_chat_completion(
+        self,
+        model: str,
+        messages: list[dict[str, Any]],
+        max_tokens: int = 256,
+        temperature: float = 0.0,
+    ) -> AsyncIterator[dict[str, Any]]:
+        client = self._make_client(timeout=120.0)
+        async for chunk in self._stream_openai_endpoint(
+            client=client,
+            close_after=self._client is None,
+            url=f"{self.endpoint}/v1/chat/completions",
+            model=model,
+            messages=messages,
+            max_tokens=max_tokens,
+            temperature=temperature,
+        ):
+            yield chunk
 
 
 class SimulatedRuntimeAdapter(RuntimeAdapter):
@@ -1027,6 +1184,214 @@ class SimulatedRuntimeAdapter(RuntimeAdapter):
         }
 
 
+class GenericOpenAIAdapter(RuntimeAdapter):
+    """Adapter for Apple mlx_lm.server or custom user-registered OpenAI-compatible local runtimes."""
+
+    supported_quantizations = ["Q4_K_M", "Q5_K_M", "Q8_0", "MLX-4bit", "MLX-8bit", "BF16", "FP16"]
+
+    def __init__(
+        self,
+        runtime_id: str,
+        display_name: str,
+        endpoint: str,
+        adapter_kind: str = "openai_compatible",
+        binary_path: str | None = None,
+        api_token: str | None = None,
+        supported_quantizations: list[str] | None = None,
+        health_path: str = "/health",
+        client: httpx.AsyncClient | None = None,
+    ) -> None:
+        self.runtime_id = runtime_id
+        self.display_name = display_name
+        self.endpoint = endpoint.rstrip("/")
+        self.adapter_kind = adapter_kind
+        self.binary_path = binary_path
+        self.api_token = api_token
+        self.health_path = health_path
+        if supported_quantizations:
+            self.supported_quantizations = supported_quantizations
+        self._client = client
+
+    def _headers(self) -> dict[str, str]:
+        return {"Authorization": f"Bearer {self.api_token}"} if self.api_token else {}
+
+    def _make_client(self, timeout: float = 2.0) -> httpx.AsyncClient:
+        return self._client or httpx.AsyncClient(timeout=timeout, trust_env=False)
+
+    async def probe(self) -> RuntimeStatus:
+        now = datetime.now(UTC)
+        caps = RuntimeCapability(
+            chat_completions=True,
+            streaming=True,
+            embeddings=False,
+            structured_outputs=False,
+            tool_calling=False,
+            vision=False,
+            model_pull=False,
+            live_memory_metrics=False,
+        )
+        close_after = self._client is None
+        client = self._make_client(timeout=1.5)
+        try:
+            models_resp = await client.get(f"{self.endpoint}/v1/models", headers=self._headers())
+            if models_resp.status_code != 200:
+                health_resp = await client.get(f"{self.endpoint}{self.health_path}", headers=self._headers())
+                return RuntimeStatus(
+                    runtime_id=self.runtime_id,
+                    display_name=self.display_name,
+                    adapter_kind=self.adapter_kind,
+                    is_simulated=False,
+                    status="error",
+                    endpoint=self.endpoint,
+                    binary_path=self.binary_path,
+                    capabilities=caps,
+                    supported_quantizations=self.supported_quantizations,
+                    last_checked=now,
+                    error=(
+                        f"HTTP {models_resp.status_code} from /v1/models (health={health_resp.status_code})"
+                    ),
+                )
+            models = [
+                DiscoveredModel(
+                    id=str(item.get("id", "local-model")),
+                    name=str(item.get("id", "local-model")),
+                    loaded=True,
+                )
+                for item in models_resp.json().get("data", [])
+            ]
+            return RuntimeStatus(
+                runtime_id=self.runtime_id,
+                display_name=self.display_name,
+                adapter_kind=self.adapter_kind,
+                is_simulated=False,
+                status="online",
+                endpoint=self.endpoint,
+                binary_path=self.binary_path,
+                version="openai-v1",
+                models=models,
+                capabilities=caps,
+                supported_quantizations=self.supported_quantizations,
+                notes=[f"Discovered via OpenAI-compatible {self.endpoint}/v1/models."],
+                last_checked=now,
+            )
+        except httpx.HTTPError as exc:
+            status_val: Literal["offline", "installed_stopped"] = (
+                "installed_stopped" if self.binary_path else "offline"
+            )
+            return RuntimeStatus(
+                runtime_id=self.runtime_id,
+                display_name=self.display_name,
+                adapter_kind=self.adapter_kind,
+                is_simulated=False,
+                status=status_val,
+                endpoint=self.endpoint,
+                binary_path=self.binary_path,
+                capabilities=caps,
+                supported_quantizations=self.supported_quantizations,
+                notes=[f"{self.display_name} not reachable at {self.endpoint}."],
+                last_checked=now,
+                error=str(exc),
+            )
+        finally:
+            if close_after:
+                await client.aclose()
+
+    async def chat_completion(
+        self,
+        model: str,
+        messages: list[dict[str, Any]],
+        max_tokens: int = 256,
+        temperature: float = 0.0,
+    ) -> dict[str, Any]:
+        close_after = self._client is None
+        client = self._make_client(timeout=120.0)
+        t0 = time.perf_counter()
+        try:
+            resp = await client.post(
+                f"{self.endpoint}/v1/chat/completions",
+                headers=self._headers(),
+                json={
+                    "model": model,
+                    "messages": messages,
+                    "max_tokens": max_tokens,
+                    "temperature": temperature,
+                    "stream": False,
+                },
+            )
+            if resp.status_code != 200:
+                raise RuntimeAdapterError(
+                    f"{self.display_name} /v1/chat/completions failed ({resp.status_code})"
+                )
+            data = resp.json()
+            elapsed_ms = (time.perf_counter() - t0) * 1000.0
+            choice = (data.get("choices") or [{}])[0]
+            usage = data.get("usage") or {}
+            comp_tokens = int(usage.get("completion_tokens") or 0)
+            prompt_tokens = int(usage.get("prompt_tokens") or 0)
+            tps = (comp_tokens / (elapsed_ms / 1000.0)) if elapsed_ms > 0 and comp_tokens > 0 else 0.0
+            return {
+                "content": str((choice.get("message") or {}).get("content", "")),
+                "finish_reason": str(choice.get("finish_reason") or "stop"),
+                "usage": {
+                    "prompt_tokens": prompt_tokens,
+                    "completion_tokens": comp_tokens,
+                    "total_tokens": prompt_tokens + comp_tokens,
+                },
+                "timings": {
+                    "ttft_ms": round(elapsed_ms * 0.2, 2),
+                    "tokens_per_sec": round(tps, 2),
+                    "prompt_tokens_per_sec": None,
+                    "load_time_ms": 0.0,
+                    "total_duration_ms": round(elapsed_ms, 2),
+                },
+            }
+        except httpx.HTTPError as exc:
+            raise RuntimeAdapterError(f"{self.display_name} request failed: {exc}") from exc
+        finally:
+            if close_after:
+                await client.aclose()
+
+    async def stream_chat_completion(
+        self,
+        model: str,
+        messages: list[dict[str, Any]],
+        max_tokens: int = 256,
+        temperature: float = 0.0,
+    ) -> AsyncIterator[dict[str, Any]]:
+        client = self._make_client(timeout=120.0)
+        async for chunk in self._stream_openai_endpoint(
+            client=client,
+            close_after=self._client is None,
+            url=f"{self.endpoint}/v1/chat/completions",
+            model=model,
+            messages=messages,
+            max_tokens=max_tokens,
+            temperature=temperature,
+            headers=self._headers(),
+        ):
+            yield chunk
+
+
+class MLXServerAdapter(GenericOpenAIAdapter):
+    """Adapter for Apple Silicon mlx_lm.server (/health, /v1/models, /v1/chat/completions)."""
+
+    def __init__(
+        self,
+        endpoint: str,
+        binary_path: str | None = None,
+        client: httpx.AsyncClient | None = None,
+    ) -> None:
+        super().__init__(
+            runtime_id="mlx",
+            display_name="Apple MLX (mlx_lm.server)",
+            endpoint=endpoint,
+            adapter_kind="mlx_openai",
+            binary_path=binary_path,
+            supported_quantizations=["MLX-4bit", "MLX-8bit", "BF16", "FP16"],
+            client=client,
+        )
+
+
 class RuntimeRegistry:
     """Registry managing all configured inference runtime adapters."""
 
@@ -1041,11 +1406,15 @@ class RuntimeRegistry:
                 api_token=settings.lmstudio_token,
             ),
             "vllm": VLLMAdapter(settings.vllm_url, binary_path=bins.get("vllm")),
+            "mlx": MLXServerAdapter(settings.mlx_url, binary_path=bins.get("mlx_lm")),
             "simulated": SimulatedRuntimeAdapter(enabled=settings.enable_simulated_runtime),
         }
 
     def register(self, adapter: RuntimeAdapter) -> None:
         self.adapters[adapter.runtime_id] = adapter
+
+    def unregister(self, runtime_id: str) -> bool:
+        return self.adapters.pop(runtime_id, None) is not None
 
     def get(self, runtime_id: str) -> RuntimeAdapter | None:
         return self.adapters.get(runtime_id)

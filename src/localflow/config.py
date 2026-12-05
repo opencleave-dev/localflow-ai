@@ -32,6 +32,7 @@ class Settings(BaseSettings):
     llamacpp_url: str = Field(default="http://127.0.0.1:8080")
     lmstudio_url: str = Field(default="http://127.0.0.1:1234")
     vllm_url: str = Field(default="http://127.0.0.1:8000")
+    mlx_url: str = Field(default="http://127.0.0.1:8081")
     lmstudio_token: str | None = Field(default=None)
 
     allow_cloud_providers: bool = Field(
@@ -44,6 +45,7 @@ class Settings(BaseSettings):
         description="Require bearer token authentication whenever bound outside loopback.",
     )
     bootstrap_token: str | None = Field(default=None)
+    rate_limit_rpm: int = Field(default=120, ge=0, le=10000)
     log_level: Literal["DEBUG", "INFO", "WARNING", "ERROR"] = "INFO"
 
     @field_validator("host")

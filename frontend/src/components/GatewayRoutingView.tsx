@@ -1,15 +1,17 @@
 import { useState } from "react";
-import { Check, Copy, GitBranch, KeyRound, Play, Plus, Shield, Trash2 } from "lucide-react";
+import { Activity, Check, Copy, GitBranch, KeyRound, Play, Plus, Shield, Trash2 } from "lucide-react";
 import { api } from "../api";
 import type {
   GatewayConfigPublic,
   GatewayLogEntry,
+  GatewayStats,
   GatewayTokenPublic,
   LatencyPreference,
   PrivacyPreference,
   RouteExplainResponse,
   RoutingRule,
   TaskType,
+  TokenScope,
 } from "../types";
 
 interface GatewayRoutingViewProps {
@@ -17,6 +19,7 @@ interface GatewayRoutingViewProps {
   tokens: GatewayTokenPublic[];
   logs: GatewayLogEntry[];
   config: GatewayConfigPublic | null;
+  stats: GatewayStats | null;
   requireLocalhostAuth: boolean;
   onRefresh: () => void;
   onToast: (msg: string, tone?: "ok" | "error") => void;
@@ -27,6 +30,7 @@ export function GatewayRoutingView({
   tokens,
   logs,
   config,
+  stats,
   requireLocalhostAuth,
   onRefresh,
   onToast,
@@ -44,10 +48,13 @@ export function GatewayRoutingView({
   const [newFallbackModel, setNewFallbackModel] = useState("qwen2.5-coder:7b-q4_k_m");
 
   const [tokenLabel, setTokenLabel] = useState("local-sdk-client");
+  const [tokenScope, setTokenScope] = useState<TokenScope>("inference");
   const [createdToken, setCreatedToken] = useState<string | null>(null);
 
   const [testPrompt, setTestPrompt] = useState("Write a Python binary_search function.");
   const [testToken, setTestToken] = useState("");
+  const [streamSse, setStreamSse] = useState(true);
+  const [streamMeta, setStreamMeta] = useState<string | null>(null);
   const [snippetKind, setSnippetKind] = useState<"python" | "curl">("python");
   const [testReply, setTestReply] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
@@ -97,9 +104,9 @@ export function GatewayRoutingView({
 
   const handleCreateToken = async () => {
     try {
-      const created = await api.createToken(tokenLabel || "local-client");
+      const created = await api.createToken(tokenLabel || "local-client", tokenScope);
       setCreatedToken(created.plaintext_token);
-      onToast("Created bearer token — copy it now (shown only once).");
+      onToast(`Created ${created.scope} bearer token — copy it now (shown only once).`);
       onRefresh();
     } catch (err) {
       onToast(err instanceof Error ? err.message : "Failed to create token", "error");
@@ -109,16 +116,37 @@ export function GatewayRoutingView({
   const handleTestGateway = async () => {
     try {
       const activeToken = testToken.trim() || createdToken || undefined;
-      const res = await api.testGatewayChat({
-        model: "auto",
-        task: explainTask,
-        prompt: testPrompt,
-        token: activeToken,
-      });
-      setTestReply(JSON.stringify(res, null, 2));
-      onToast("Gateway /v1/chat/completions responded.");
+      if (streamSse) {
+        setTestReply("");
+        setStreamMeta("Streaming SSE tokens...");
+        let accumulated = "";
+        let lastTtft = 0;
+        const result = await api.streamGatewayChat(
+          { model: "auto", task: explainTask, prompt: testPrompt, token: activeToken },
+          (delta, ttftMs) => {
+            accumulated += delta;
+            lastTtft = ttftMs;
+            setTestReply(accumulated);
+          }
+        );
+        setStreamMeta(
+          `TTFT ${lastTtft}ms · Total ${result.totalMs}ms · Runtime=${result.headers["X-LocalFlow-Runtime"] ?? "?"} · Mode=${result.headers["X-LocalFlow-Mode"] ?? "?"}`
+        );
+        onToast("Completed live SSE stream from /v1/chat/completions.");
+      } else {
+        setStreamMeta(null);
+        const res = await api.testGatewayChat({
+          model: "auto",
+          task: explainTask,
+          prompt: testPrompt,
+          token: activeToken,
+        });
+        setTestReply(JSON.stringify(res, null, 2));
+        onToast("Gateway /v1/chat/completions responded.");
+      }
       onRefresh();
     } catch (err) {
+      setStreamMeta(null);
       onToast(err instanceof Error ? err.message : "Gateway call failed", "error");
     }
   };
@@ -256,6 +284,14 @@ print(resp.choices[0].message.content)`;
                 aria-label="Optional Gateway Bearer Token"
                 className="flex-1 min-w-[180px] px-3 py-2 rounded-lg bg-obsidian-950 border border-obsidian-700 text-xs font-mono text-white"
               />
+              <label className="inline-flex items-center gap-1.5 text-xs font-mono text-slate-300 px-2">
+                <input
+                  type="checkbox"
+                  checked={streamSse}
+                  onChange={(e) => setStreamSse(e.target.checked)}
+                />
+                Stream SSE
+              </label>
               <button
                 onClick={handleTestGateway}
                 className="inline-flex items-center gap-2 px-3.5 py-2 rounded-lg bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-semibold text-xs"
@@ -265,8 +301,14 @@ print(resp.choices[0].message.content)`;
             </div>
           </div>
 
-          {testReply && (
-            <pre className="rounded-lg border border-obsidian-700 bg-obsidian-950 p-3 text-[11px] font-mono text-emerald-200 overflow-x-auto max-h-44">
+          {streamMeta && (
+            <div className="text-[11px] font-mono text-sky-300 bg-sky-500/10 border border-sky-500/30 rounded px-2.5 py-1.5">
+              {streamMeta}
+            </div>
+          )}
+
+          {testReply !== null && (
+            <pre className="rounded-lg border border-obsidian-700 bg-obsidian-950 p-3 text-[11px] font-mono text-emerald-200 overflow-x-auto max-h-44 whitespace-pre-wrap">
               {testReply}
             </pre>
           )}
@@ -449,6 +491,16 @@ print(resp.choices[0].message.content)`;
               placeholder="Token label"
               className="flex-1 px-3 py-2 rounded-lg bg-obsidian-950 border border-obsidian-700 text-xs text-white"
             />
+            <select
+              value={tokenScope}
+              onChange={(e) => setTokenScope(e.target.value as TokenScope)}
+              aria-label="Token Scope"
+              className="px-2.5 py-2 rounded-lg bg-obsidian-950 border border-obsidian-700 text-xs font-mono text-white"
+            >
+              <option value="inference">inference</option>
+              <option value="read">read</option>
+              <option value="admin">admin</option>
+            </select>
             <button
               onClick={handleCreateToken}
               className="px-3 py-2 rounded-lg bg-amber-500/20 hover:bg-amber-500/30 border border-amber-500/40 text-xs font-medium text-amber-300"
@@ -468,7 +520,7 @@ print(resp.choices[0].message.content)`;
               <div key={t.token_id} className="flex items-center justify-between rounded-lg border border-obsidian-700 bg-obsidian-950 px-3 py-2 text-xs font-mono">
                 <div>
                   <span className="text-white">{t.label}</span>{" "}
-                  <span className="text-slate-400">({t.prefix}…)</span>
+                  <span className="text-slate-400">({t.prefix}… · {t.scope})</span>
                 </div>
                 <button
                   onClick={async () => {
@@ -485,10 +537,40 @@ print(resp.choices[0].message.content)`;
         </div>
 
         <div className="rounded-xl border border-obsidian-700 bg-obsidian-900/90 p-5 space-y-3">
-          <h2 className="text-base font-semibold text-white flex items-center gap-2">
-            <Shield className="w-4 h-4 text-emerald-400" />
-            Gateway Metadata Audit Log (Zero Prompt Storage)
-          </h2>
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <h2 className="text-base font-semibold text-white flex items-center gap-2">
+              <Shield className="w-4 h-4 text-emerald-400" />
+              Gateway Analytics &amp; Audit Log (Zero Prompt Storage)
+            </h2>
+            {stats && (
+              <span className="text-xs font-mono text-slate-400 flex items-center gap-1">
+                <Activity className="w-3.5 h-3.5 text-sky-400" />
+                {stats.rate_limit_rpm} RPM cap
+              </span>
+            )}
+          </div>
+          {stats && (
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-xs font-mono tabular-nums">
+              <div className="rounded border border-obsidian-800 bg-obsidian-950 px-2.5 py-2">
+                <div className="text-slate-400 text-[10px]">TOTAL / REAL</div>
+                <div className="text-white">
+                  {stats.total_requests} / {stats.real_requests}
+                </div>
+              </div>
+              <div className="rounded border border-obsidian-800 bg-obsidian-950 px-2.5 py-2">
+                <div className="text-slate-400 text-[10px]">SIMULATED</div>
+                <div className="text-amber-300">{stats.simulated_requests}</div>
+              </div>
+              <div className="rounded border border-obsidian-800 bg-obsidian-950 px-2.5 py-2">
+                <div className="text-slate-400 text-[10px]">P50 LATENCY</div>
+                <div className="text-emerald-300">{stats.p50_latency_ms} ms</div>
+              </div>
+              <div className="rounded border border-obsidian-800 bg-obsidian-950 px-2.5 py-2">
+                <div className="text-slate-400 text-[10px]">P95 LATENCY</div>
+                <div className="text-sky-300">{stats.p95_latency_ms} ms</div>
+              </div>
+            </div>
+          )}
           {logs.length === 0 ? (
             <p className="text-xs text-slate-400">No gateway calls recorded yet.</p>
           ) : (

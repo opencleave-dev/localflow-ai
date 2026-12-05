@@ -10,18 +10,25 @@ from localflow.schemas import (
     FitResponse,
     FitTier,
     HardwareProfile,
+    KVQuantType,
     MemoryBreakdown,
     ModelCatalogEntry,
     QuantizationVariant,
 )
 
+_KV_BYTES_MAP: dict[KVQuantType, float] = {
+    "FP16": 2.0,
+    "Q8_0": 1.0,
+    "Q4_0": 0.5,
+}
+
 
 def estimate_kv_cache_gb(
     entry: ModelCatalogEntry,
     context_tokens: int,
-    kv_bytes_per_element: int = 2,
+    kv_bytes_per_element: float = 2.0,
 ) -> float:
-    """Estimate FP16 KV-cache memory in GiB for GQA/MHA attention layers."""
+    """Estimate KV-cache memory in GiB for GQA/MHA attention layers."""
     # 2 tensors (K and V) * layers * kv_heads * head_dim * context * bytes
     total_bytes = (
         2 * entry.kv_layers * entry.kv_heads * entry.head_dim * context_tokens * kv_bytes_per_element
@@ -45,7 +52,11 @@ def _pick_best_variant_and_runtime(
 ) -> tuple[QuantizationVariant, str, FitTier, MemoryBreakdown, float]:
     accel_gb = _available_accelerator_gb(hardware)
     ram_gb = hardware.memory.available_ram_gb
-    kv_gb = estimate_kv_cache_gb(entry, req.context_tokens)
+    kv_gb = estimate_kv_cache_gb(
+        entry,
+        req.context_tokens,
+        kv_bytes_per_element=_KV_BYTES_MAP[req.kv_quant],
+    )
 
     best_tuple: tuple[QuantizationVariant, str, FitTier, MemoryBreakdown, float] | None = None
 
@@ -172,9 +183,15 @@ def recommend_models(
         assumptions = [
             f"Weights estimate uses {variant.quant} "
             f"({variant.bits_per_weight} bpw ≈ {variant.estimated_file_gb} GiB).",
-            f"KV cache calculated for {req.context_tokens:,} tokens in FP16 ({memory.kv_cache_gb} GiB).",
+            f"KV cache calculated for {req.context_tokens:,} tokens in {req.kv_quant} "
+            f"({memory.kv_cache_gb} GiB).",
             f"Includes {memory.runtime_overhead_gb} GiB runtime CUDA/Metal/context buffer margin.",
         ]
+        if req.kv_quant != "FP16":
+            uncertainty_warnings.append(
+                f"Quantized KV cache ({req.kv_quant}) reduces long-context VRAM usage, "
+                "but can slightly degrade needle-in-a-haystack recall."
+            )
 
         if any(g.vram_source == "unavailable" for g in hardware.gpus) or not hardware.gpus:
             confidence: ConfidenceLevel = "estimated_low"
@@ -252,7 +269,7 @@ def recommend_models(
         request=req,
         recommendations=recommendations,
         methodology_notes=[
-            "Memory estimates sum quantized weight footprint, FP16 KV-cache allocation, "
+            f"Memory estimates sum quantized weight footprint, {req.kv_quant} KV-cache allocation, "
             "and runtime scratch overhead.",
             "Estimates are advisory heuristics—never guarantees. Validate with "
             "Benchmark Lab on your target prompt suite.",

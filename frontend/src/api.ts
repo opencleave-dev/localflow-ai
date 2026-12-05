@@ -3,13 +3,17 @@ import type {
   BenchmarkComparison,
   BenchmarkRun,
   BenchmarkSuiteInfo,
+  CustomRuntimeConfig,
   DownloadJob,
+  EvaluatorType,
   FitRequest,
   FitResponse,
   GatewayConfigPublic,
   GatewayLogEntry,
+  GatewayStats,
   GatewayTokenCreated,
   GatewayTokenPublic,
+  GGUFInspectResponse,
   HardwareProfile,
   LatencyPreference,
   ModelCatalogEntry,
@@ -18,7 +22,9 @@ import type {
   RoutingRule,
   RuntimeStatus,
   TaskType,
+  TelemetryHistoryPoint,
   TelemetrySnapshot,
+  TokenScope,
 } from "./types";
 
 async function request<T>(url: string, init?: RequestInit): Promise<T> {
@@ -61,6 +67,19 @@ export const api = {
   listHardwareProfiles: () => request<HardwareProfile[]>("/api/v1/hardware/profiles"),
 
   listRuntimes: () => request<RuntimeStatus[]>("/api/v1/runtimes"),
+  listCustomRuntimes: () => request<CustomRuntimeConfig[]>("/api/v1/runtimes/custom"),
+  createCustomRuntime: (body: {
+    runtime_id: string;
+    display_name: string;
+    endpoint: string;
+    supported_quantizations?: string[];
+  }) =>
+    request<CustomRuntimeConfig>("/api/v1/runtimes/custom", {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+  deleteCustomRuntime: (runtimeId: string) =>
+    request<void>(`/api/v1/runtimes/custom/${encodeURIComponent(runtimeId)}`, { method: "DELETE" }),
 
   listCatalog: (filters?: { q?: string; task?: string; modality?: string; license_id?: string }) => {
     const params = new URLSearchParams();
@@ -74,6 +93,11 @@ export const api = {
     request<{ source: string; items: Array<Record<string, unknown>> }>(
       `/api/v1/catalog/live/huggingface?q=${encodeURIComponent(q)}&limit=6`
     ),
+  inspectGguf: (filePath: string) =>
+    request<GGUFInspectResponse>("/api/v1/catalog/inspect-gguf", {
+      method: "POST",
+      body: JSON.stringify({ file_path: filePath }),
+    }),
 
   adviseFit: (body: FitRequest & { profile_id?: string }) =>
     request<FitResponse>("/api/v1/advisor/recommend", {
@@ -94,6 +118,21 @@ export const api = {
     request<DownloadJob>(`/api/v1/downloads/${encodeURIComponent(jobId)}/cancel`, { method: "POST" }),
 
   listBenchmarkSuites: () => request<BenchmarkSuiteInfo[]>("/api/v1/benchmarks/suites"),
+  createCustomSuite: (body: {
+    suite_id: string;
+    name: string;
+    task: TaskType;
+    description: string;
+    prompt: string;
+    evaluator_type: EvaluatorType;
+    evaluator_arg: string;
+  }) =>
+    request<BenchmarkSuiteInfo>("/api/v1/benchmarks/suites", {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+  deleteCustomSuite: (suiteId: string) =>
+    request<void>(`/api/v1/benchmarks/suites/${encodeURIComponent(suiteId)}`, { method: "DELETE" }),
   listBenchmarks: () => request<BenchmarkRun[]>("/api/v1/benchmarks"),
   runBenchmark: (body: {
     runtime_id: string;
@@ -109,6 +148,7 @@ export const api = {
     request<void>(`/api/v1/benchmarks/${encodeURIComponent(runId)}`, { method: "DELETE" }),
 
   getTelemetry: () => request<TelemetrySnapshot>("/api/v1/telemetry"),
+  getTelemetryHistory: () => request<TelemetryHistoryPoint[]>("/api/v1/telemetry/history"),
 
   listRoutes: () => request<RoutingRule[]>("/api/v1/routes"),
   createRoute: (body: {
@@ -147,14 +187,15 @@ export const api = {
       { method: "POST" }
     ),
   listTokens: () => request<GatewayTokenPublic[]>("/api/v1/gateway/tokens"),
-  createToken: (label: string) =>
+  createToken: (label: string, scope: TokenScope = "inference") =>
     request<GatewayTokenCreated>("/api/v1/gateway/tokens", {
       method: "POST",
-      body: JSON.stringify({ label }),
+      body: JSON.stringify({ label, scope }),
     }),
   revokeToken: (tokenId: string) =>
     request<void>(`/api/v1/gateway/tokens/${encodeURIComponent(tokenId)}`, { method: "DELETE" }),
   listGatewayLogs: () => request<GatewayLogEntry[]>("/api/v1/gateway/logs"),
+  getGatewayStats: () => request<GatewayStats>("/api/v1/gateway/stats"),
 
   testGatewayChat: (body: {
     model: string;
@@ -172,4 +213,71 @@ export const api = {
         max_tokens: 160,
       }),
     }),
+
+  streamGatewayChat: async (
+    body: { model: string; task: TaskType; prompt: string; token?: string },
+    onDelta: (delta: string, ttftMs: number) => void
+  ): Promise<{ totalMs: number; headers: Record<string, string> }> => {
+    const t0 = performance.now();
+    const resp = await fetch("/v1/chat/completions", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        ...(body.token ? { Authorization: `Bearer ${body.token}` } : {}),
+      },
+      body: JSON.stringify({
+        model: body.model,
+        task: body.task,
+        messages: [{ role: "user", content: body.prompt }],
+        max_tokens: 160,
+        stream: true,
+      }),
+    });
+    if (!resp.ok) {
+      let msg = `HTTP ${resp.status}`;
+      try {
+        const err = await resp.json();
+        if (err?.detail) msg = String(err.detail);
+      } catch {
+        // ignore
+      }
+      throw new Error(msg);
+    }
+    const headers: Record<string, string> = {};
+    for (const h of ["X-LocalFlow-Rule", "X-LocalFlow-Runtime", "X-LocalFlow-Mode", "X-LocalFlow-Fallback"]) {
+      const val = resp.headers.get(h);
+      if (val) headers[h] = val;
+    }
+    const reader = resp.body?.getReader();
+    if (!reader) throw new Error("Streaming response body is unavailable.");
+    const decoder = new TextDecoder();
+    let buffer = "";
+    let firstTokenMs: number | null = null;
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      const lines = buffer.split("\n");
+      buffer = lines.pop() ?? "";
+      for (const rawLine of lines) {
+        const trimmed = rawLine.trim();
+        if (!trimmed.startsWith("data:")) continue;
+        const payload = trimmed.slice(5).trim();
+        if (payload === "[DONE]") continue;
+        try {
+          const parsed = JSON.parse(payload) as {
+            choices?: Array<{ delta?: { content?: string } }>;
+          };
+          const delta = parsed.choices?.[0]?.delta?.content;
+          if (delta) {
+            if (firstTokenMs === null) firstTokenMs = Math.round(performance.now() - t0);
+            onDelta(delta, firstTokenMs);
+          }
+        } catch {
+          // ignore malformed partial SSE chunk
+        }
+      }
+    }
+    return { totalMs: Math.round(performance.now() - t0), headers };
+  },
 };
