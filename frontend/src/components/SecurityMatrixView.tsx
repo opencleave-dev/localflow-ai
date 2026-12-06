@@ -1,4 +1,6 @@
-import { CheckCircle2, Lock, ShieldCheck } from "lucide-react";
+import { useState } from "react";
+import { Activity, CheckCircle2, Lock, ShieldCheck } from "lucide-react";
+import { api } from "../api";
 import type { AppSettings, GatewayConfigPublic } from "../types";
 
 interface SecurityMatrixViewProps {
@@ -7,6 +9,17 @@ interface SecurityMatrixViewProps {
 }
 
 export function SecurityMatrixView({ settings, gatewayConfig }: SecurityMatrixViewProps) {
+  const [metricsPreview, setMetricsPreview] = useState<string | null>(null);
+  const [loadingMetrics, setLoadingMetrics] = useState(false);
+
+  const handleLoadMetrics = async () => {
+    setLoadingMetrics(true);
+    try {
+      setMetricsPreview(await api.getPrometheusMetrics());
+    } finally {
+      setLoadingMetrics(false);
+    }
+  };
   const checks = [
     {
       label: "Loopback Bind Default",
@@ -39,9 +52,10 @@ export function SecurityMatrixView({ settings, gatewayConfig }: SecurityMatrixVi
 
   const matrix = [
     { platform: "Linux + NVIDIA CUDA", vram: "Detected (nvidia-smi)", util: "Detected", runtimes: "Ollama, llama.cpp, vLLM" },
+    { platform: "Linux + AMD ROCm", vram: "Detected (rocm-smi)", util: "Detected", runtimes: "Ollama (ROCm), llama.cpp (HIP), vLLM" },
     { platform: "Windows + NVIDIA CUDA", vram: "Detected (nvidia-smi)", util: "Detected", runtimes: "Ollama, llama.cpp, LM Studio" },
     { platform: "Windows + Intel/AMD Integrated", vram: "Unavailable (shared RAM)", util: "Unsupported", runtimes: "llama.cpp (CPU/Vulkan), Ollama" },
-    { platform: "macOS Apple Silicon (M1–M4)", vram: "Estimated (~75% Unified)", util: "Unsupported", runtimes: "Ollama, LM Studio, llama.cpp (Metal)" },
+    { platform: "macOS Apple Silicon (M1–M4)", vram: "Estimated (~75% Unified)", util: "Unsupported", runtimes: "mlx_lm.server, Ollama, LM Studio, llama.cpp" },
     { platform: "CI / GPU-less Sandbox", vram: "Synthetic Lab Profiles", util: "Unsupported", runtimes: "Simulated Runtime (explicitly badged)" },
   ];
 
@@ -74,6 +88,33 @@ export function SecurityMatrixView({ settings, gatewayConfig }: SecurityMatrixVi
             </div>
           ))}
         </div>
+      </div>
+
+      <div className="rounded-xl border border-obsidian-700 bg-obsidian-900/90 p-5 space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <h2 className="text-base font-semibold text-white flex items-center gap-2">
+              <Activity className="w-4 h-4 text-sky-400" />
+              Prometheus / OpenMetrics Exporter (`/metrics`)
+            </h2>
+            <p className="text-xs text-slate-400 mt-0.5">
+              Zero-prompt host CPU/RAM, runtime online gauges, and gateway latency exposition.
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={handleLoadMetrics}
+            disabled={loadingMetrics}
+            className="px-3 py-1.5 rounded-lg bg-sky-500/20 hover:bg-sky-500/30 border border-sky-500/40 text-xs font-mono text-sky-300"
+          >
+            {loadingMetrics ? "Fetching..." : "Inspect /metrics"}
+          </button>
+        </div>
+        {metricsPreview && (
+          <pre className="rounded-lg border border-obsidian-700 bg-obsidian-950 p-3 text-[11px] font-mono text-emerald-200 max-h-56 overflow-y-auto whitespace-pre-wrap">
+            {metricsPreview}
+          </pre>
+        )}
       </div>
 
       <div className="rounded-xl border border-obsidian-700 bg-obsidian-900/90 p-5 space-y-3">

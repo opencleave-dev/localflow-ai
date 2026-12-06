@@ -3,11 +3,14 @@ import type {
   BenchmarkComparison,
   BenchmarkRun,
   BenchmarkSuiteInfo,
+  CustomModelCreate,
   CustomRuntimeConfig,
   DownloadJob,
   EvaluatorType,
   FitRequest,
   FitResponse,
+  GatewayArenaCandidate,
+  GatewayArenaResult,
   GatewayConfigPublic,
   GatewayLogEntry,
   GatewayStats,
@@ -16,6 +19,7 @@ import type {
   GGUFInspectResponse,
   HardwareProfile,
   LatencyPreference,
+  LocalArtifactInfo,
   ModelCatalogEntry,
   PrivacyPreference,
   RouteExplainResponse,
@@ -107,6 +111,19 @@ export const api = {
       method: "POST",
       body: JSON.stringify({ file_path: filePath }),
     }),
+  createCustomModel: (body: CustomModelCreate) =>
+    request<ModelCatalogEntry>("/api/v1/catalog/custom", {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+  deleteCustomModel: (modelId: string) =>
+    request<void>(`/api/v1/catalog/custom/${encodeURIComponent(modelId)}`, { method: "DELETE" }),
+
+  listLocalArtifacts: () => request<LocalArtifactInfo[]>("/api/v1/downloads/local-files"),
+  deleteLocalArtifact: (relativePath: string) =>
+    request<void>(`/api/v1/downloads/local-files?path=${encodeURIComponent(relativePath)}`, {
+      method: "DELETE",
+    }),
 
   adviseFit: (body: FitRequest & { profile_id?: string }) =>
     request<FitResponse>("/api/v1/advisor/recommend", {
@@ -155,6 +172,14 @@ export const api = {
     request<BenchmarkComparison>(`/api/v1/benchmarks/compare?run_ids=${encodeURIComponent(runIds.join(","))}`),
   deleteBenchmark: (runId: string) =>
     request<void>(`/api/v1/benchmarks/${encodeURIComponent(runId)}`, { method: "DELETE" }),
+  runBenchmarkSweep: (body: {
+    runtime_id: string;
+    model_id: string;
+    quant: string;
+    suite_id: string;
+    contexts: number[];
+    hardware_profile_id?: string;
+  }) => request<BenchmarkRun[]>("/api/v1/benchmarks/sweep", { method: "POST", body: JSON.stringify(body) }),
 
   getTelemetry: () => request<TelemetrySnapshot>("/api/v1/telemetry"),
   getTelemetryHistory: () => request<TelemetryHistoryPoint[]>("/api/v1/telemetry/history"),
@@ -205,6 +230,21 @@ export const api = {
     request<void>(`/api/v1/gateway/tokens/${encodeURIComponent(tokenId)}`, { method: "DELETE" }),
   listGatewayLogs: () => request<GatewayLogEntry[]>("/api/v1/gateway/logs"),
   getGatewayStats: () => request<GatewayStats>("/api/v1/gateway/stats"),
+  compareGatewayArena: (body: {
+    prompt: string;
+    candidates: GatewayArenaCandidate[];
+    max_tokens?: number;
+    temperature?: number;
+  }) =>
+    request<GatewayArenaResult[]>("/api/v1/gateway/compare", {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+  getPrometheusMetrics: async (): Promise<string> => {
+    const resp = await fetch("/metrics");
+    if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+    return resp.text();
+  },
 
   testGatewayChat: (body: {
     model: string;

@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "localflow-ai"
-version = "0.2.1"
+version = "0.3.0"
 description = "Run the right open model on the hardware you have — offline-first local model operations cockpit."
 readme = "README.md"
 license = { text = "MIT" }

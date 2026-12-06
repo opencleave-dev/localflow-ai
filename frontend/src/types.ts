@@ -138,6 +138,7 @@ export interface ModelCatalogEntry {
   source_repo: string;
   source_url: string;
   verified_source: string;
+  is_custom?: boolean;
   description: string;
   variants: QuantizationVariant[];
   tags: string[];
@@ -207,6 +208,8 @@ export interface DownloadJob {
   created_at: string;
   updated_at: string;
   error: string | null;
+  shard_count?: number;
+  mmproj_downloaded?: boolean;
 }
 
 export interface BenchmarkSuiteInfo {
@@ -399,6 +402,51 @@ export interface GGUFInspectResponse {
   tensor_count: number;
   metadata_kv_count: number;
   valid_gguf: boolean;
+  architecture?: string | null;
+  model_name?: string | null;
+  context_length?: number | null;
+}
+
+export interface CustomModelCreate {
+  model_id: string;
+  name: string;
+  provider?: string;
+  parameters_b: number;
+  max_context?: number;
+  license_id: string;
+  license_name: string;
+  license_url: string;
+  requires_license_acceptance?: boolean;
+  source_repo: string;
+  description: string;
+  quant?: string;
+  estimated_file_gb: number;
+  supported_runtimes?: string[];
+  download_url?: string | null;
+}
+
+export interface LocalArtifactInfo {
+  filename: string;
+  relative_path: string;
+  size_bytes: number;
+  modified_at: string;
+  artifact_kind: "gguf" | "sim_manifest" | "mmproj" | "other";
+}
+
+export interface GatewayArenaCandidate {
+  runtime_id: string;
+  model_id: string;
+}
+
+export interface GatewayArenaResult {
+  runtime_id: string;
+  model_id: string;
+  run_mode: "real" | "simulated" | "error";
+  content: string;
+  ttft_ms: number | null;
+  tokens_per_sec: number | null;
+  total_duration_ms: number | null;
+  error: string | null;
 }
 
 export interface TelemetryHistoryPoint {

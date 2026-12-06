@@ -1,20 +1,103 @@
-"""Pure-Python GGUF binary header inspector and integrity verifier."""
+"""Pure-Python GGUF binary header & bounded KV metadata inspector."""
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import struct
 from pathlib import Path
+from typing import BinaryIO
 
 from localflow.schemas import GGUFInspectResponse
+
+_MAX_KV_SCAN = 256
+_MAX_STRING_BYTES = 4096
+_SCALAR_SIZES: dict[int, tuple[str, int]] = {
+    0: ("<B", 1),
+    1: ("<b", 1),
+    2: ("<H", 2),
+    3: ("<h", 2),
+    4: ("<I", 4),
+    5: ("<i", 4),
+    6: ("<f", 4),
+    7: ("<?", 1),
+    10: ("<Q", 8),
+    11: ("<q", 8),
+    12: ("<d", 8),
+}
 
 
 class GGUFValidationError(Exception):
     """Raised when a target GGUF file path is invalid, unsafe, or unreadable."""
 
 
+def _read_exact(handle: BinaryIO, count: int) -> bytes | None:
+    data = handle.read(count)
+    return data if len(data) == count else None
+
+
+def _read_gguf_string(handle: BinaryIO) -> str | None:
+    len_bytes = _read_exact(handle, 8)
+    if len_bytes is None:
+        return None
+    (length,) = struct.unpack("<Q", len_bytes)
+    if length > _MAX_STRING_BYTES:
+        return None
+    raw = _read_exact(handle, length)
+    if raw is None:
+        return None
+    return raw.decode("utf-8", errors="replace")
+
+
+def _parse_early_kv_metadata(
+    target: Path,
+    metadata_kv_count: int,
+) -> tuple[str | None, str | None, int | None]:
+    """Decode architecture, name, and context_length safely from early GGUF KV entries."""
+    architecture: str | None = None
+    model_name: str | None = None
+    context_candidates: dict[str, int] = {}
+
+    with contextlib.suppress(OSError, struct.error), target.open("rb") as handle:
+        handle.seek(24)
+        for _ in range(min(metadata_kv_count, _MAX_KV_SCAN)):
+            key = _read_gguf_string(handle)
+            vtype_bytes = _read_exact(handle, 4)
+            if key is None or vtype_bytes is None:
+                break
+            (vtype,) = struct.unpack("<I", vtype_bytes)
+
+            if vtype == 8:
+                val_str = _read_gguf_string(handle)
+                if val_str is None:
+                    break
+                if key == "general.architecture":
+                    architecture = val_str
+                elif key == "general.name":
+                    model_name = val_str
+            elif vtype in _SCALAR_SIZES:
+                fmt, size = _SCALAR_SIZES[vtype]
+                raw = _read_exact(handle, size)
+                if raw is None:
+                    break
+                (scalar,) = struct.unpack(fmt, raw)
+                if isinstance(scalar, int) and key.endswith(".context_length"):
+                    prefix = key.split(".", 1)[0]
+                    context_candidates[prefix] = int(scalar)
+            else:
+                # Stop safely before tokenizer arrays or unknown nested structures
+                break
+
+    ctx_len: int | None = None
+    if architecture and architecture in context_candidates:
+        ctx_len = context_candidates[architecture]
+    elif context_candidates:
+        ctx_len = next(iter(context_candidates.values()))
+    return architecture, model_name, ctx_len
+
+
 def inspect_gguf_file(raw_path: str, allowed_dir: Path | None = None) -> GGUFInspectResponse:
-    """Safely inspect GGUF magic header (24 bytes), version, counts, and SHA-256.
+    """Safely inspect GGUF magic header (24 bytes), early KV metadata, and SHA-256.
 
     When ``allowed_dir`` is supplied (e.g. non-loopback LAN exposure), target paths are
     resolved and strictly confined within ``allowed_dir``. Invalid magic headers fail
@@ -62,6 +145,7 @@ def inspect_gguf_file(raw_path: str, allowed_dir: Path | None = None) -> GGUFIns
         while chunk := handle.read(1024 * 1024):
             hasher.update(chunk)
 
+    architecture, model_name, context_length = _parse_early_kv_metadata(target, metadata_kv_count)
     return GGUFInspectResponse(
         file_path=str(target),
         file_size_bytes=file_size,
@@ -71,4 +155,7 @@ def inspect_gguf_file(raw_path: str, allowed_dir: Path | None = None) -> GGUFIns
         tensor_count=tensor_count,
         metadata_kv_count=metadata_kv_count,
         valid_gguf=True,
+        architecture=architecture,
+        model_name=model_name,
+        context_length=context_length,
     )

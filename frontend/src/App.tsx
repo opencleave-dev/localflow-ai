@@ -32,6 +32,7 @@ import type {
   GatewayStats,
   GatewayTokenPublic,
   HardwareProfile,
+  LocalArtifactInfo,
   ModelCatalogEntry,
   RoutingRule,
   RuntimeStatus,
@@ -63,6 +64,7 @@ export function App() {
   const [hardware, setHardware] = useState<HardwareProfile | null>(null);
   const [runtimes, setRuntimes] = useState<RuntimeStatus[]>([]);
   const [catalog, setCatalog] = useState<ModelCatalogEntry[]>([]);
+  const [localArtifacts, setLocalArtifacts] = useState<LocalArtifactInfo[]>([]);
   const [downloads, setDownloads] = useState<DownloadJob[]>([]);
   const [suites, setSuites] = useState<BenchmarkSuiteInfo[]>([]);
   const [benchmarks, setBenchmarks] = useState<BenchmarkRun[]>([]);
@@ -70,7 +72,7 @@ export function App() {
   const [telemetryHistory, setTelemetryHistory] = useState<TelemetryHistoryPoint[]>([]);
   const [customRuntimes, setCustomRuntimes] = useState<CustomRuntimeConfig[]>([]);
   const [gatewayStats, setGatewayStats] = useState<GatewayStats | null>(null);
-  const [appVersion, setAppVersion] = useState("0.2.1");
+  const [appVersion, setAppVersion] = useState("0.3.0");
   const [rules, setRules] = useState<RoutingRule[]>([]);
   const [tokens, setTokens] = useState<GatewayTokenPublic[]>([]);
   const [logs, setLogs] = useState<GatewayLogEntry[]>([]);
@@ -95,6 +97,7 @@ export function App() {
         rts,
         customRts,
         cat,
+        artifacts,
         dls,
         suiteList,
         benchRuns,
@@ -112,6 +115,7 @@ export function App() {
         api.listRuntimes(),
         api.listCustomRuntimes(),
         api.listCatalog(),
+        api.listLocalArtifacts().catch(() => []),
         api.listDownloads(),
         api.listBenchmarkSuites(),
         api.listBenchmarks(),
@@ -131,6 +135,7 @@ export function App() {
       setRuntimes(rts);
       setCustomRuntimes(customRts);
       setCatalog(cat);
+      setLocalArtifacts(artifacts);
       setDownloads(dls);
       setSuites(suiteList);
       setBenchmarks(benchRuns);
@@ -394,9 +399,18 @@ export function App() {
                 <CatalogDownloadsView
                   catalog={catalog}
                   downloads={downloads}
+                  localArtifacts={localArtifacts}
                   defaultModelsDir={settings?.models_dir ?? ".localflow/models"}
                   offlineMode={settings?.offline_mode ?? true}
-                  onRefreshDownloads={async () => setDownloads(await api.listDownloads())}
+                  onRefreshCatalog={async () => setCatalog(await api.listCatalog())}
+                  onRefreshDownloads={async () => {
+                    const [nextDl, nextArt] = await Promise.all([
+                      api.listDownloads(),
+                      api.listLocalArtifacts().catch(() => []),
+                    ]);
+                    setDownloads(nextDl);
+                    setLocalArtifacts(nextArt);
+                  }}
                   onToast={showToast}
                 />
               )}
@@ -436,6 +450,7 @@ export function App() {
                   logs={logs}
                   config={gatewayConfig}
                   stats={gatewayStats}
+                  runtimes={runtimes}
                   requireLocalhostAuth={settings?.require_gateway_auth_on_localhost ?? false}
                   onRefresh={() => loadAll(false)}
                   onToast={showToast}

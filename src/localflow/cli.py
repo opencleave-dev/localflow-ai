@@ -13,7 +13,7 @@ from rich.table import Table
 from localflow.adapters import RuntimeRegistry
 from localflow.advisor import recommend_models
 from localflow.api import create_app
-from localflow.benchmark import run_benchmark_suite
+from localflow.benchmark import export_runs_to_markdown, run_benchmark_suite, run_benchmark_sweep
 from localflow.config import Settings
 from localflow.gguf import GGUFValidationError, inspect_gguf_file
 from localflow.probe import get_profile_by_id, probe_host
@@ -224,12 +224,68 @@ def cmd_token_create(
     console.print(f"Plaintext token (save now, shown once): [bold]{created.plaintext_token}[/bold]")
 
 
+@app.command("sweep")
+def cmd_sweep(
+    runtime: str = typer.Option("simulated", "--runtime"),
+    model: str = typer.Option("qwen2.5-coder:7b-q4_k_m", "--model"),
+    quant: str = typer.Option("Q4_K_M", "--quant"),
+    suite: str = typer.Option("coding_python_algo", "--suite"),
+    contexts: str = typer.Option("4096,8192,16384", "--contexts"),
+    profile: str | None = typer.Option(None, "--profile"),
+    markdown: bool = typer.Option(False, "--markdown"),
+) -> None:
+    """Run a context-scaling benchmark sweep and persist results to SQLite."""
+    cfg = Settings()
+    cfg.ensure_directories()
+    store = LocalFlowStore(cfg.db_path)
+    host = probe_host(cfg.data_dir)
+    hw = get_profile_by_id(profile, host_profile=host) if profile else host
+    registry = RuntimeRegistry(cfg, binaries=host.runtime_binaries)
+    adapter = registry.get(runtime)
+    if not adapter:
+        raise typer.BadParameter(f"Unknown runtime '{runtime}'.")
+
+    ctx_list = [int(c.strip()) for c in contexts.split(",") if c.strip()]
+    runs = asyncio.run(
+        run_benchmark_sweep(
+            adapter=adapter,
+            runtime_id=runtime,
+            model_id=model,
+            quant=quant,
+            suite_id=suite,
+            contexts=ctx_list,
+            hardware=hw,
+            custom_suite=store.get_custom_suite(suite),
+        )
+    )
+    for r in runs:
+        store.save_benchmark_run(r)
+    if markdown:
+        typer.echo(export_runs_to_markdown(runs))
+        return
+    table = Table(title=f"Context Sweep ({model} · {runtime})")
+    table.add_column("Context")
+    table.add_column("Mode")
+    table.add_column("TTFT (ms)")
+    table.add_column("TPS")
+    table.add_column("Quality")
+    for r in runs:
+        table.add_row(
+            f"{r.context_tokens:,}",
+            r.run_mode.upper(),
+            str(r.avg_ttft_ms),
+            str(r.avg_tps),
+            f"{round(r.quality_score * 100):.0f}%",
+        )
+    console.print(table)
+
+
 @app.command("inspect-gguf")
 def cmd_inspect_gguf(
     file_path: str = typer.Argument(..., help="Path to a local .gguf file to verify."),
     json_output: bool = typer.Option(False, "--json"),
 ) -> None:
-    """Inspect a local GGUF binary header, tensor count, KV metadata count, and SHA-256."""
+    """Inspect a local GGUF binary header, early KV metadata, and SHA-256."""
     try:
         info = inspect_gguf_file(file_path)
     except GGUFValidationError as exc:
@@ -238,9 +294,10 @@ def cmd_inspect_gguf(
     if json_output:
         typer.echo(info.model_dump_json(indent=2))
         return
+    meta = f" arch={info.architecture or '-'} name={info.model_name or '-'} ctx={info.context_length or '-'}"
     console.print(
         f"GGUF valid=[bold]{info.valid_gguf}[/bold] magic={info.magic} version={info.version} "
-        f"tensors={info.tensor_count} kv={info.metadata_kv_count} sha256={info.sha256}"
+        f"tensors={info.tensor_count} kv={info.metadata_kv_count}{meta} sha256={info.sha256}"
     )
 
 

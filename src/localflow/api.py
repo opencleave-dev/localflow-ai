@@ -33,20 +33,29 @@ from localflow.advisor import recommend_models
 from localflow.benchmark import (
     compare_benchmark_runs,
     export_runs_to_csv,
+    export_runs_to_markdown,
     list_benchmark_suites,
     run_benchmark_suite,
+    run_benchmark_sweep,
 )
 from localflow.catalog import (
     LicenseValidationError,
     OfflineModeBlockedError,
+    build_custom_catalog_entry,
     fetch_huggingface_models,
     get_catalog_entry,
     search_offline_catalog,
 )
 from localflow.config import Settings
-from localflow.downloads import DownloadManager, DownloadValidationError
+from localflow.downloads import (
+    DownloadManager,
+    DownloadValidationError,
+    delete_local_artifact,
+    list_local_artifacts,
+)
 from localflow.gateway import evaluate_routes
 from localflow.gguf import GGUFValidationError, inspect_gguf_file
+from localflow.metrics import render_prometheus_metrics
 from localflow.monitor import capture_telemetry
 from localflow.probe import get_profile_by_id, get_synthetic_profiles, probe_host
 from localflow.schemas import (
@@ -54,13 +63,17 @@ from localflow.schemas import (
     BenchmarkRun,
     BenchmarkRunRequest,
     BenchmarkSuiteInfo,
+    BenchmarkSweepRequest,
     CustomBenchmarkSuiteCreate,
+    CustomModelCreate,
     CustomRuntimeConfig,
     CustomRuntimeCreate,
     DownloadJob,
     DownloadRequest,
     FitRequest,
     FitResponse,
+    GatewayArenaRequest,
+    GatewayArenaResult,
     GatewayConfigPublic,
     GatewayLogEntry,
     GatewayStats,
@@ -70,6 +83,7 @@ from localflow.schemas import (
     GGUFInspectRequest,
     GGUFInspectResponse,
     HardwareProfile,
+    LocalArtifactInfo,
     ModelCatalogEntry,
     RouteExplainRequest,
     RouteExplainResponse,
@@ -411,10 +425,52 @@ def create_app(
         modality: str | None = None,
         license_id: str | None = None,
         runtime_id: str | None = None,
+        app_state: AppState = Depends(get_state),
     ) -> list[ModelCatalogEntry]:
         return search_offline_catalog(
-            query=q, task=task, modality=modality, license_id=license_id, runtime_id=runtime_id
+            query=q,
+            task=task,
+            modality=modality,
+            license_id=license_id,
+            runtime_id=runtime_id,
+            extra_entries=app_state.store.list_custom_models(),
         )
+
+    @app.post(
+        "/api/v1/catalog/custom",
+        response_model=ModelCatalogEntry,
+        status_code=201,
+        dependencies=[Depends(verify_admin_auth)],
+    )
+    def register_custom_model(
+        body: CustomModelCreate,
+        app_state: AppState = Depends(get_state),
+    ) -> ModelCatalogEntry:
+        if get_catalog_entry(body.model_id):
+            raise HTTPException(
+                status_code=400,
+                detail=f"Model ID '{body.model_id}' conflicts with a curated catalog entry.",
+            )
+        if not body.license_url.startswith("https://"):
+            raise HTTPException(status_code=400, detail="License URL must start with https://.")
+        entry = build_custom_catalog_entry(body)
+        return app_state.store.save_custom_model(entry)
+
+    @app.delete(
+        "/api/v1/catalog/custom/{model_id}",
+        status_code=204,
+        dependencies=[Depends(verify_admin_auth)],
+    )
+    def remove_custom_model(
+        model_id: str,
+        app_state: AppState = Depends(get_state),
+    ) -> Response:
+        if get_catalog_entry(model_id):
+            raise HTTPException(status_code=400, detail="Cannot delete curated built-in catalog models.")
+        deleted = app_state.store.delete_custom_model(model_id)
+        if not deleted:
+            raise HTTPException(status_code=404, detail=f"Custom model '{model_id}' not found.")
+        return Response(status_code=204)
 
     @app.get("/api/v1/catalog/live/huggingface")
     async def lookup_huggingface(
@@ -449,8 +505,11 @@ def create_app(
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @app.get("/api/v1/catalog/{model_id}", response_model=ModelCatalogEntry)
-    def get_model_detail(model_id: str) -> ModelCatalogEntry:
-        entry = get_catalog_entry(model_id)
+    def get_model_detail(
+        model_id: str,
+        app_state: AppState = Depends(get_state),
+    ) -> ModelCatalogEntry:
+        entry = get_catalog_entry(model_id, extra_entries=app_state.store.list_custom_models())
         if not entry:
             raise HTTPException(status_code=404, detail=f"Model '{model_id}' not found in catalog.")
         return entry
@@ -465,12 +524,30 @@ def create_app(
             hardware = app_state.current_hardware(body.profile_id)
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
-        return recommend_models(hardware=hardware, req=body)
+        all_models = search_offline_catalog(extra_entries=app_state.store.list_custom_models())
+        return recommend_models(hardware=hardware, req=body, catalog=all_models)
 
-    # --- Downloads ---
+    # --- Downloads & Local Artifact Disk Inventory ---
     @app.get("/api/v1/downloads", response_model=list[DownloadJob])
     def list_downloads(app_state: AppState = Depends(get_state)) -> list[DownloadJob]:
         return app_state.store.list_download_jobs()
+
+    @app.get("/api/v1/downloads/local-files", response_model=list[LocalArtifactInfo])
+    def get_local_artifacts(app_state: AppState = Depends(get_state)) -> list[LocalArtifactInfo]:
+        return list_local_artifacts(app_state.settings.models_dir)
+
+    @app.delete("/api/v1/downloads/local-files", status_code=204, dependencies=[Depends(verify_admin_auth)])
+    def remove_local_artifact(
+        path: str,
+        app_state: AppState = Depends(get_state),
+    ) -> Response:
+        try:
+            deleted = delete_local_artifact(app_state.settings.models_dir, path)
+        except DownloadValidationError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        if not deleted:
+            raise HTTPException(status_code=404, detail=f"Artifact '{path}' not found.")
+        return Response(status_code=204)
 
     @app.post(
         "/api/v1/downloads",
@@ -581,6 +658,35 @@ def create_app(
         app_state.store.save_benchmark_run(run)
         return run
 
+    @app.post("/api/v1/benchmarks/sweep", response_model=list[BenchmarkRun], status_code=201)
+    async def execute_benchmark_sweep(
+        body: BenchmarkSweepRequest,
+        app_state: AppState = Depends(get_state),
+    ) -> list[BenchmarkRun]:
+        adapter = app_state.registry.get(body.runtime_id)
+        if not adapter:
+            raise HTTPException(status_code=404, detail=f"Unknown runtime '{body.runtime_id}'.")
+        try:
+            hardware = app_state.current_hardware(body.hardware_profile_id)
+            custom_suite = app_state.store.get_custom_suite(body.suite_id)
+            runs = await run_benchmark_sweep(
+                adapter=adapter,
+                runtime_id=body.runtime_id,
+                model_id=body.model_id,
+                quant=body.quant,
+                suite_id=body.suite_id,
+                contexts=body.contexts,
+                hardware=hardware,
+                custom_suite=custom_suite,
+            )
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except RuntimeAdapterError as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
+        for run in runs:
+            app_state.store.save_benchmark_run(run)
+        return runs
+
     @app.get("/api/v1/benchmarks/compare", response_model=BenchmarkComparison)
     def compare_benchmarks(
         run_ids: str,
@@ -602,6 +708,12 @@ def create_app(
                 content=export_runs_to_csv(runs),
                 media_type="text/csv",
                 headers={"Content-Disposition": 'attachment; filename="localflow-benchmarks.csv"'},
+            )
+        if format == "markdown":
+            return PlainTextResponse(
+                content=export_runs_to_markdown(runs),
+                media_type="text/markdown",
+                headers={"Content-Disposition": 'attachment; filename="localflow-benchmarks.md"'},
             )
         return Response(
             content=json.dumps([r.model_dump(mode="json") for r in runs], indent=2),
@@ -781,6 +893,105 @@ def create_app(
     @app.get("/api/v1/gateway/stats", response_model=GatewayStats)
     def get_gateway_stats(app_state: AppState = Depends(get_state)) -> GatewayStats:
         return app_state.store.compute_gateway_stats(app_state.settings.rate_limit_rpm)
+
+    @app.post(
+        "/api/v1/gateway/compare",
+        response_model=list[GatewayArenaResult],
+        dependencies=[Depends(verify_inference_auth)],
+    )
+    async def gateway_arena_compare(
+        body: GatewayArenaRequest,
+        app_state: AppState = Depends(get_state),
+    ) -> list[GatewayArenaResult]:
+        app_state.record_inference_hit()
+        results: list[GatewayArenaResult] = []
+        messages = [{"role": "user", "content": body.prompt}]
+        for cand in body.candidates:
+            adapter = app_state.registry.get(cand.runtime_id)
+            if not adapter:
+                results.append(
+                    GatewayArenaResult(
+                        runtime_id=cand.runtime_id,
+                        model_id=cand.model_id,
+                        run_mode="error",
+                        content="",
+                        error=f"Runtime '{cand.runtime_id}' is not registered.",
+                    )
+                )
+                continue
+            run_mode: str = "simulated" if adapter.is_simulated else "real"
+            t0 = time.perf_counter()
+            try:
+                resp = await adapter.chat_completion(
+                    model=cand.model_id,
+                    messages=messages,
+                    max_tokens=body.max_tokens,
+                    temperature=body.temperature,
+                )
+                timings = resp.get("timings") or {}
+                usage = resp.get("usage") or {}
+                elapsed_ms = round((time.perf_counter() - t0) * 1000, 2)
+                app_state.store.record_gateway_log(
+                    GatewayLogEntry(
+                        log_id=f"gw_{uuid4().hex[:10]}",
+                        timestamp=datetime.now(UTC),
+                        endpoint="/api/v1/gateway/compare",
+                        rule_id="arena",
+                        runtime_id=adapter.runtime_id,
+                        model_id=cand.model_id,
+                        run_mode=run_mode,  # type: ignore[arg-type]
+                        status_code=200,
+                        latency_ms=elapsed_ms,
+                        prompt_tokens=usage.get("prompt_tokens"),
+                        completion_tokens=usage.get("completion_tokens"),
+                    )
+                )
+                results.append(
+                    GatewayArenaResult(
+                        runtime_id=adapter.runtime_id,
+                        model_id=cand.model_id,
+                        run_mode=run_mode,  # type: ignore[arg-type]
+                        content=str(resp.get("content", "")),
+                        ttft_ms=float(timings.get("ttft_ms") or 0.0),
+                        tokens_per_sec=float(timings.get("tokens_per_sec") or 0.0),
+                        total_duration_ms=float(timings.get("total_duration_ms") or elapsed_ms),
+                    )
+                )
+            except RuntimeAdapterError as exc:
+                results.append(
+                    GatewayArenaResult(
+                        runtime_id=adapter.runtime_id,
+                        model_id=cand.model_id,
+                        run_mode="error",
+                        content="",
+                        error=str(exc),
+                    )
+                )
+        return results
+
+    @app.get("/metrics")
+    async def prometheus_metrics(app_state: AppState = Depends(get_state)) -> PlainTextResponse:
+        runtimes = await app_state.registry.probe_all()
+        hardware = app_state.current_hardware()
+        telemetry = capture_telemetry(
+            hardware=hardware,
+            runtimes=runtimes,
+            data_dir=app_state.settings.data_dir,
+            gateway_rps=app_state.current_rps(),
+        )
+        gw_stats = app_state.store.compute_gateway_stats(app_state.settings.rate_limit_rpm)
+        bench_count = len(app_state.store.list_benchmark_runs(limit=500))
+        payload = render_prometheus_metrics(
+            telemetry=telemetry,
+            runtimes=runtimes,
+            gateway_stats=gw_stats,
+            benchmark_count=bench_count,
+            offline_mode=app_state.settings.offline_mode,
+        )
+        return PlainTextResponse(
+            content=payload,
+            media_type="text/plain; version=0.0.4; charset=utf-8",
+        )
 
     # --- OpenAI-compatible Local API Gateway (/v1/*) ---
     @app.get("/v1/models", dependencies=[Depends(verify_gateway_auth)])

@@ -38,6 +38,7 @@ export function BenchmarkLabView({
   const [suiteId, setSuiteId] = useState(suites[0]?.suite_id || "coding_python_algo");
   const [contextTokens, setContextTokens] = useState(4096);
   const [running, setRunning] = useState(false);
+  const [sweeping, setSweeping] = useState(false);
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
   const [comparison, setComparison] = useState<BenchmarkComparison | null>(null);
   const [expandedRunId, setExpandedRunId] = useState<string | null>(null);
@@ -124,6 +125,26 @@ export function BenchmarkLabView({
     }
   };
 
+  const handleRunSweep = async () => {
+    setSweeping(true);
+    try {
+      const created = await api.runBenchmarkSweep({
+        runtime_id: runtimeId,
+        model_id: modelId,
+        quant,
+        suite_id: suiteId,
+        contexts: [4096, 8192, 16384],
+        hardware_profile_id: hardware.profile_id,
+      });
+      onToast(`Completed ${created.length}-point context sweep (4K / 8K / 16K).`);
+      onRefreshRuns();
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : "Context sweep failed", "error");
+    } finally {
+      setSweeping(false);
+    }
+  };
+
   const toggleSelect = (id: string) => {
     setSelectedIds((prev) =>
       prev.includes(id) ? prev.filter((item) => item !== id) : prev.length < 4 ? [...prev, id] : prev
@@ -173,6 +194,12 @@ export function BenchmarkLabView({
             className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg bg-obsidian-800 hover:bg-obsidian-700 border border-obsidian-700 text-xs text-slate-200"
           >
             <Download className="w-3.5 h-3.5" /> Export CSV
+          </a>
+          <a
+            href="/api/v1/benchmarks/export?format=markdown"
+            className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg bg-obsidian-800 hover:bg-obsidian-700 border border-obsidian-700 text-xs text-slate-200"
+          >
+            <Download className="w-3.5 h-3.5" /> Export MD
           </a>
         </div>
       </div>
@@ -343,19 +370,29 @@ export function BenchmarkLabView({
               </button>
             )}
           </div>
-          <label className="flex items-center gap-2 font-mono">
-            Context:
-            <select
-              value={contextTokens}
-              onChange={(e) => setContextTokens(Number(e.target.value))}
-              className="px-2 py-1 rounded bg-obsidian-950 border border-obsidian-700 text-white"
+          <div className="flex items-center gap-3">
+            <label className="flex items-center gap-2 font-mono">
+              Context:
+              <select
+                value={contextTokens}
+                onChange={(e) => setContextTokens(Number(e.target.value))}
+                className="px-2 py-1 rounded bg-obsidian-950 border border-obsidian-700 text-white"
+              >
+                <option value={4096}>4,096</option>
+                <option value={8192}>8,192</option>
+                <option value={16384}>16,384</option>
+                <option value={32768}>32,768</option>
+              </select>
+            </label>
+            <button
+              type="button"
+              onClick={handleRunSweep}
+              disabled={sweeping}
+              className="px-2.5 py-1 rounded bg-sky-500/20 hover:bg-sky-500/30 border border-sky-500/40 font-mono text-sky-300 disabled:opacity-50"
             >
-              <option value={4096}>4,096</option>
-              <option value={8192}>8,192</option>
-              <option value={16384}>16,384</option>
-              <option value={32768}>32,768</option>
-            </select>
-          </label>
+              {sweeping ? "Sweeping..." : "Run Context Sweep (4K/8K/16K)"}
+            </button>
+          </div>
         </div>
       </div>
 

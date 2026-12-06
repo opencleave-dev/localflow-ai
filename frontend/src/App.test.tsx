@@ -81,11 +81,17 @@ describe("LocalFlow Cockpit UI", () => {
           return json({
             status: "ok",
             service: "localflow-ai",
-            version: "0.2.1",
+            version: "0.3.0",
             offline_mode: true,
             bind_host: "127.0.0.1",
           });
         }
+        if (url === "/metrics") {
+          return new Response("# TYPE localflow_host_cpu_percent gauge\nlocalflow_host_cpu_percent 12.0\n", {
+            status: 200,
+          });
+        }
+        if (url.includes("/api/v1/downloads/local-files")) return json([]);
         if (url.includes("/api/v1/settings")) {
           return json({
             offline_mode: true,
@@ -275,7 +281,7 @@ describe("LocalFlow Cockpit UI", () => {
     await waitFor(() => {
       expect(screen.getByText("Local Operations Cockpit")).toBeInTheDocument();
     });
-    expect(screen.getByText("v0.2.1")).toBeInTheDocument();
+    expect(screen.getByText("v0.3.0")).toBeInTheDocument();
     expect(screen.getByText("OFFLINE MODE")).toBeInTheDocument();
     expect(screen.getByText("Unsupported on host")).toBeInTheDocument();
     expect(screen.getByLabelText("CPU Telemetry Sparkline")).toBeInTheDocument();
@@ -296,6 +302,8 @@ describe("LocalFlow Cockpit UI", () => {
     });
     expect(screen.getByText("Inspect Local .gguf File Header")).toBeInTheDocument();
     expect(screen.getByText("LAN mode confines to models_dir")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /Import Custom Model/i })).toBeInTheDocument();
+    expect(screen.getByText(/Local Disk Artifacts/i)).toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: /Download Q4_K_M/i }));
     await waitFor(() => {
       expect(screen.getByText("License acceptance required.")).toBeInTheDocument();
@@ -303,9 +311,11 @@ describe("LocalFlow Cockpit UI", () => {
 
     fireEvent.click(within(nav).getByRole("button", { name: /Benchmark Lab/i }));
     expect(screen.getByRole("button", { name: /New Custom Suite/i })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /Run Context Sweep/i })).toBeInTheDocument();
 
     fireEvent.click(within(nav).getByRole("button", { name: /Gateway & Routing/i }));
     expect(screen.getByText("P50 LATENCY")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /Compare A vs B/i })).toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: /Explain Route Resolution/i }));
     await waitFor(() => {
       expect(screen.getByText(/FALLBACK USED/)).toBeInTheDocument();
@@ -313,5 +323,6 @@ describe("LocalFlow Cockpit UI", () => {
 
     fireEvent.click(within(nav).getByRole("button", { name: /Security & Matrix/i }));
     expect(screen.getByText("Live Security & Privacy Checks")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /Inspect \/metrics/i })).toBeInTheDocument();
   });
 });

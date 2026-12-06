@@ -28,6 +28,7 @@ from localflow.schemas import (
     GatewayTokenCreated,
     GatewayTokenPublic,
     HardwareProfile,
+    ModelCatalogEntry,
     RoutingRule,
     RoutingRuleCreate,
     TokenScope,
@@ -45,7 +46,7 @@ def hash_token(plaintext: str) -> str:
 class LocalFlowStore:
     """Thread-safe SQLite store using WAL mode and explicit parameterized queries."""
 
-    SCHEMA_VERSION = 2
+    SCHEMA_VERSION = 3
 
     def __init__(self, db_path: Path) -> None:
         self.db_path = db_path
@@ -167,6 +168,12 @@ class LocalFlowStore:
                     evaluator_type TEXT NOT NULL,
                     evaluator_arg TEXT NOT NULL,
                     created_at TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS custom_models (
+                    model_id TEXT PRIMARY KEY,
+                    created_at TEXT NOT NULL,
+                    payload_json TEXT NOT NULL
                 );
                 """
             )
@@ -746,10 +753,41 @@ class LocalFlowStore:
             cursor = conn.execute("DELETE FROM custom_suites WHERE suite_id = ?", (suite_id,))
             return cursor.rowcount > 0
 
+    def save_custom_model(self, entry: ModelCatalogEntry) -> ModelCatalogEntry:
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT OR REPLACE INTO custom_models (model_id, created_at, payload_json)
+                VALUES (?, ?, ?)
+                """,
+                (entry.model_id, _utc_now(), entry.model_dump_json()),
+            )
+        return entry
+
+    def list_custom_models(self) -> list[ModelCatalogEntry]:
+        with self._connect() as conn:
+            rows = conn.execute("SELECT payload_json FROM custom_models ORDER BY created_at ASC").fetchall()
+        return [ModelCatalogEntry.model_validate_json(row["payload_json"]) for row in rows]
+
+    def get_custom_model(self, model_id: str) -> ModelCatalogEntry | None:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT payload_json FROM custom_models WHERE model_id = ?", (model_id,)
+            ).fetchone()
+        return ModelCatalogEntry.model_validate_json(row["payload_json"]) if row else None
+
+    def delete_custom_model(self, model_id: str) -> bool:
+        with self._connect() as conn:
+            cursor = conn.execute("DELETE FROM custom_models WHERE model_id = ?", (model_id,))
+            return cursor.rowcount > 0
+
     def dump_export_summary(self) -> dict[str, Any]:
         return {
             "schema_version": self.SCHEMA_VERSION,
             "benchmark_count": len(self.list_benchmark_runs(limit=500)),
             "routing_rules": len(self.list_routing_rules()),
             "gateway_tokens": self.count_gateway_tokens(),
+            "custom_models": len(self.list_custom_models()),
+            "custom_runtimes": len(self.list_custom_runtimes()),
+            "custom_suites": len(self.list_custom_suites()),
         }

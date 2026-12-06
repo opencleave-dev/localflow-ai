@@ -45,6 +45,11 @@ Canonical deterministic suites (`coding_python_algo`, `structured_json_extract`,
 
 ![LocalFlow AI Benchmark Lab](docs/screenshots/benchmark-lab.png)
 
+### OpenAI-Compatible Gateway & Side-by-Side Model Arena
+Localhost-bound OpenAI API surface (`/v1/chat/completions`, `/v1/models`, `/v1/embeddings`), explainable priority routing, scoped Bearer tokens, rate-limit quota headers, and live side-by-side model latency/quality comparison.
+
+![LocalFlow AI Gateway & Side-by-Side Arena](docs/screenshots/gateway-arena.png)
+
 ---
 
 ## Core Capabilities
@@ -53,12 +58,12 @@ Canonical deterministic suites (`coding_python_algo`, `structured_json_extract`,
 | :--- | :--- | :--- |
 | **Hardware Probe** | OS, CPU architecture/threads, RAM, disk, multi-GPU CUDA (`nvidia-smi`), AMD ROCm (`rocm-smi`), Apple Metal unified estimate, Windows CIM iGPU caveats, binary discovery, synthetic lab profiles | [`src/localflow/probe.py`](src/localflow/probe.py) |
 | **Runtime Adapters** | Non-invasive discovery & streaming execution for **Ollama**, **llama.cpp (`llama-server`)**, **LM Studio**, **vLLM**, **Apple MLX (`mlx_lm.server`)**, user-registered OpenAI endpoints, and **Simulated Runtime** | [`src/localflow/adapters.py`](src/localflow/adapters.py) |
-| **Model Catalog & GGUF Inspector** | Curated offline catalog (`10` models), optional gated Hugging Face Hub lookup, explicit license gate, and pure-Python binary `.gguf` header + SHA-256 verification | [`src/localflow/catalog.py`](src/localflow/catalog.py), [`src/localflow/gguf.py`](src/localflow/gguf.py) |
-| **Fit Advisor** | GQA/MHA KV-cache math with selectable `FP16`/`Q8_0`/`Q4_0` precision, weight footprint, overhead margins, task/latency/privacy scoring (`0–100`), explicit uncertainty warnings | [`src/localflow/advisor.py`](src/localflow/advisor.py) |
-| **Safe Downloads** | Path-traversal guard, runtime-verified quantization validation, chunked SHA-256 verification, HTTP `206` Range resume, and cancellation with `.part` cleanup | [`src/localflow/downloads.py`](src/localflow/downloads.py) |
-| **Benchmark Lab** | Built-in & SQLite-persisted custom suites (`contains_all`, `json_keys`, `regex_match`, `python_ast`), real vs. simulated separation, comparison guard, JSON & CSV export | [`src/localflow/benchmark.py`](src/localflow/benchmark.py) |
-| **Local API Gateway & Router** | Priority rules, `/api/v1/routes/explain`, fallback, `/v1/models`, `/v1/chat/completions` (JSON + live SSE), `/v1/embeddings`, RPM rate limiting (`429`), scoped Bearer tokens, `p50`/`p95` stats | [`src/localflow/gateway.py`](src/localflow/gateway.py), [`src/localflow/api.py`](src/localflow/api.py) |
-| **SQLite Persistence** | WAL-mode storage for hardware snapshots, benchmarks, rules, downloads, hashed tokens, and metadata-only audit logs | [`src/localflow/storage.py`](src/localflow/storage.py) |
+| **Model Catalog & GGUF Inspector** | Curated (`10`) + SQLite custom model catalog (`custom_models`), optional gated HF Hub lookup, explicit license gate, and pure-Python binary `.gguf` header/KV metadata (`architecture`, `name`, `context_length`) + SHA-256 verification | [`src/localflow/catalog.py`](src/localflow/catalog.py), [`src/localflow/gguf.py`](src/localflow/gguf.py) |
+| **Fit Advisor** | GQA/MHA KV-cache math with selectable `FP16`/`Q8_0`/`Q4_0` precision across curated & custom models, weight footprint, overhead margins, task/latency/privacy scoring (`0–100`) | [`src/localflow/advisor.py`](src/localflow/advisor.py) |
+| **Safe Downloads & Disk Inventory** | Path-traversal guard, verified quantization selection, chunked SHA-256 verification, HTTP `206` Range resume, multi-shard `extra_urls` + companion `mmproj`, and confined local disk artifact manager | [`src/localflow/downloads.py`](src/localflow/downloads.py) |
+| **Benchmark Lab** | Built-in & SQLite-persisted custom suites, context-scaling sweeps (`4K/8K/16K`), real vs. simulated separation, comparison guard, JSON, CSV & Markdown export | [`src/localflow/benchmark.py`](src/localflow/benchmark.py) |
+| **Local API Gateway, Arena & `/metrics`** | Priority rules, `/api/v1/routes/explain`, side-by-side Arena (`/api/v1/gateway/compare`), `/v1/*` OpenAI surface, RPM rate limiting (`429`), scoped tokens, `p50`/`p95` stats, and Prometheus `/metrics` | [`src/localflow/gateway.py`](src/localflow/gateway.py), [`src/localflow/metrics.py`](src/localflow/metrics.py) |
+| **SQLite Persistence** | WAL-mode storage (`SCHEMA_VERSION = 3`) for hardware, benchmarks, custom models/runtimes/suites, rules, downloads, hashed tokens, and metadata-only audit logs | [`src/localflow/storage.py`](src/localflow/storage.py) |
 
 ---
 
@@ -120,8 +125,9 @@ uv run localflow serve
 | `uv run localflow probe [--profile ID] [--json]` | Inspect host hardware or synthetic profiles with `FactSource` provenance |
 | `uv run localflow runtimes [--json]` | Probe Ollama, llama.cpp, LM Studio, vLLM, MLX, custom OpenAI, and Simulated Runtime non-invasively |
 | `uv run localflow advise --task coding --context 8192 [--kv-quant FP16|Q8_0|Q4_0]` | Rank open-weight models for your active hardware profile and KV-cache precision |
-| `uv run localflow inspect-gguf <file.gguf> [--json]` | Validate local `.gguf` header magic, version, tensor/KV counts, and SHA-256 |
+| `uv run localflow inspect-gguf <file.gguf> [--json]` | Validate `.gguf` header magic, early KV metadata (`arch`/`name`/`ctx`), and SHA-256 |
 | `uv run localflow bench --runtime simulated --model ...` | Run reproducible benchmark suite and persist metadata to SQLite |
+| `uv run localflow sweep --contexts 4096,8192,16384 [--markdown]` | Run multi-context benchmark sweep and emit table or Markdown report |
 | `uv run localflow token create --label my-client [--scope inference|read|admin]` | Generate a scoped high-entropy `lf_...` Bearer token (stored as SHA-256 hash) |
 | `uv run localflow doctor` | Audit bind host, offline enforcement, cloud guard, and SQLite state |
 | `uv run localflow serve [--host 127.0.0.1] [--port 8787]` | Start FastAPI dashboard API, SPA server, and `/v1/*` OpenAI gateway |
@@ -193,12 +199,12 @@ See [SECURITY.md](SECURITY.md) for vulnerability disclosure and [docs/security-p
 
 ### Known Limitations
 - **Integrated GPUs & Apple Silicon**: Windows integrated GPUs (e.g., Intel Iris Xe) and Apple Silicon unified memory do not expose NVML per-process GPU utilization counters; unsupported metrics are flagged `supported=false` rather than guessed.
-- **Advisory Fit Modeling**: Fit Advisor memory totals model quantized weights + FP16 KV cache + runtime scratch overhead as transparent heuristics—always validate on target hardware in Benchmark Lab.
-- **Direct GGUF Pulls**: Non-simulated pulls support running Ollama daemons (`/api/pull`) and single-file HTTP URLs; multi-shard Hugging Face GGUF direct transfers are planned.
+- **Advisory Fit Modeling**: Fit Advisor memory totals model quantized weights + KV cache (`FP16`/`Q8_0`/`Q4_0`) + runtime scratch overhead as transparent heuristics—always validate on target hardware in Benchmark Lab.
+- **Direct HTTP Transfers**: Single-file transfers support HTTP `206` Range resumption; multi-shard `extra_urls` + companion `mmproj` transfers stream sequentially per shard with aggregated SHA-256 verification.
 
 ### Roadmap
-- Multi-shard Hugging Face GGUF downloader and companion `mmproj` resolution
-- OpenTelemetry trace export (`OTLP`) and Prometheus `/metrics` endpoint for gateway monitoring
+- OpenTelemetry trace export (`OTLP`) alongside existing Prometheus `/metrics`
+- LoRA / adapter hot-swap tracking and tensor-parallel multi-node fit modeling
 - Signed release installers and optional Electron/Tauri desktop shell packaging
 
 ---

@@ -28,12 +28,16 @@ Interactive OpenAPI docs: `http://127.0.0.1:8787/docs`
 
 | Method | Path | Description |
 | :--- | :--- | :--- |
-| `GET` | `/api/v1/catalog` | Filter offline catalog (`q`, `task`, `modality`, `license_id`, `runtime_id`) |
+| `GET` | `/api/v1/catalog` | Filter offline + SQLite custom catalog (`q`, `task`, `modality`, `license_id`, `runtime_id`) |
+| `POST` | `/api/v1/catalog/custom` | Register a custom GGUF / Hugging Face model in SQLite (`admin` auth when enabled, `201`) |
+| `DELETE` | `/api/v1/catalog/custom/{model_id}` | Remove a user-registered custom model from SQLite (`204`) |
 | `GET` | `/api/v1/catalog/{model_id}` | Full catalog entry, KV dimensions, license URL, and quantization variants |
 | `GET` | `/api/v1/catalog/live/huggingface` | Query Hugging Face Hub `/api/models` (returns `403` when `offline_mode=true`) |
-| `POST` | `/api/v1/catalog/inspect-gguf` | Inspect local `.gguf` binary header, tensor/KV counts, and SHA-256 (fast-rejects invalid magic; LAN mode confines to `models_dir`) |
+| `POST` | `/api/v1/catalog/inspect-gguf` | Inspect local `.gguf` binary header, early KV metadata (`architecture`, `name`, `context_length`), and SHA-256 (LAN mode confines to `models_dir`) |
 | `GET` | `/api/v1/downloads` | List queued, active, completed, failed, and cancelled download jobs |
-| `POST` | `/api/v1/downloads` | Start download with explicit `destination_dir`, verified `quant`, and `accepted_license_id` (supports HTTP `206` Range resume) |
+| `POST` | `/api/v1/downloads` | Start download with explicit `destination_dir`, verified `quant`, `accepted_license_id`, optional `extra_urls` shards & `mmproj_url` |
+| `GET` | `/api/v1/downloads/local-files` | Scan `models_dir` for `.gguf`, `.mmproj.gguf`, and `.sim-manifest.json` disk artifacts |
+| `DELETE` | `/api/v1/downloads/local-files` | Delete local disk artifact strictly confined to `models_dir` (`?path=...`) |
 | `POST` | `/api/v1/downloads/{job_id}/cancel` | Cancel active job and clean up temporary `.part` file |
 
 ## 4. Fit Advisor & Benchmark Lab
@@ -46,8 +50,9 @@ Interactive OpenAPI docs: `http://127.0.0.1:8787/docs`
 | `DELETE` | `/api/v1/benchmarks/suites/{suite_id}` | Delete a custom suite from SQLite (`400` if built-in, `404` if missing) |
 | `GET` | `/api/v1/benchmarks` | List persisted benchmark runs (`?run_mode=real|simulated`) |
 | `POST` | `/api/v1/benchmarks/run` | Execute reproducible benchmark suite and store metrics in SQLite |
+| `POST` | `/api/v1/benchmarks/sweep` | Execute context-scaling benchmark sweep across multiple `contexts` in one batch (`201`) |
 | `GET` | `/api/v1/benchmarks/compare` | Side-by-side comparison (`?run_ids=id1,id2`) with mixed-mode warning if real+simulated |
-| `GET` | `/api/v1/benchmarks/export` | Export benchmark runs as `json` or `csv` (`?format=json|csv`) |
+| `GET` | `/api/v1/benchmarks/export` | Export benchmark runs as `json`, `csv`, or `markdown` (`?format=json|csv|markdown`) |
 | `GET` | `/api/v1/benchmarks/{run_id}` | Fetch a single benchmark run with per-case rubric breakdown |
 | `DELETE` | `/api/v1/benchmarks/{run_id}` | Delete a stored benchmark run from SQLite |
 
@@ -64,9 +69,11 @@ Interactive OpenAPI docs: `http://127.0.0.1:8787/docs`
 | `POST` | `/api/v1/routes/explain` | Dry-run trace explaining rule match, privacy enforcement, and fallback resolution |
 | `GET` | `/api/v1/gateway/config` | Public gateway bind host, loopback status, and auth status |
 | `GET` | `/api/v1/gateway/stats` | Aggregated request totals (real vs simulated), `p50`/`p95` latency, and configured `rate_limit_rpm` |
+| `POST` | `/api/v1/gateway/compare` | Side-by-side Model Arena comparing 2–4 `(runtime_id, model_id)` candidates on one prompt (zero prompt storage) |
 | `POST` | `/api/v1/gateway/tokens` | Generate high-entropy `lf_...` Bearer token with `scope` (`inference`, `read`, `admin`) |
 | `DELETE` | `/api/v1/gateway/tokens/{token_id}` | Revoke Bearer token |
 | `GET` | `/api/v1/gateway/logs` | Metadata-only audit log (`prompt_content_not_stored`) |
+| `GET` | `/metrics` | Prometheus OpenMetrics (`text/plain; version=0.0.4`) operational metrics without prompt leakage |
 | `GET` | `/v1/models` | OpenAI-compatible model listing across online runtimes (`read` scope allowed) |
 | `POST` | `/v1/chat/completions` | OpenAI-compatible chat completions (JSON + SSE streaming); enforces inference scope & RPM rate limit (`429`) |
 | `POST` | `/v1/embeddings` | OpenAI-compatible embeddings; returns `501` if selected runtime lacks embedding support |

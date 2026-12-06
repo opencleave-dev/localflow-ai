@@ -423,3 +423,51 @@ def export_runs_to_csv(runs: list[BenchmarkRun]) -> str:
             ]
         )
     return buf.getvalue()
+
+
+def export_runs_to_markdown(runs: list[BenchmarkRun]) -> str:
+    """Render reproducible benchmark runs as a GitHub-Flavored Markdown table."""
+    lines = [
+        "# LocalFlow AI Benchmark Report",
+        "",
+        "| Run ID | Mode | Runtime | Model | Quant | Context | TTFT (ms) | TPS | Quality |",
+        "| :--- | :--- | :--- | :--- | :--- | ---: | ---: | ---: | ---: |",
+    ]
+    for r in runs:
+        badge = "SIMULATED" if r.run_mode == "simulated" else "REAL"
+        lines.append(
+            f"| `{r.run_id}` | {badge} | {r.runtime_id} | `{r.model_id}` | "
+            f"{r.quant} | {r.context_tokens:,} | {r.avg_ttft_ms} | {r.avg_tps} | "
+            f"{round(r.quality_score * 100):.0f}% |"
+        )
+    return "\n".join(lines) + "\n"
+
+
+async def run_benchmark_sweep(
+    adapter: RuntimeAdapter,
+    runtime_id: str,
+    model_id: str,
+    quant: str,
+    suite_id: str,
+    contexts: list[int],
+    hardware: HardwareProfile,
+    custom_suite: CustomBenchmarkSuite | None = None,
+) -> list[BenchmarkRun]:
+    """Execute deterministic benchmark runs across multiple context window sizes."""
+    runs: list[BenchmarkRun] = []
+    for ctx in contexts:
+        run = await run_benchmark_suite(
+            adapter=adapter,
+            req=BenchmarkRunRequest(
+                runtime_id=runtime_id,
+                model_id=model_id,
+                quant=quant,
+                suite_id=suite_id,
+                context_tokens=ctx,
+                hardware_profile_id=hardware.profile_id,
+            ),
+            hardware=hardware,
+            custom_suite=custom_suite,
+        )
+        runs.append(run)
+    return runs

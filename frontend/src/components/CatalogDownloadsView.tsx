@@ -1,13 +1,15 @@
 import { useState } from "react";
-import { CheckCircle2, Copy, Download, FileCode2, Globe, Lock, Search, ShieldAlert, XCircle } from "lucide-react";
+import { CheckCircle2, Copy, Download, FileCode2, Globe, HardDrive, Lock, Plus, Search, ShieldAlert, Trash2, XCircle } from "lucide-react";
 import { api } from "../api";
-import type { DownloadJob, GGUFInspectResponse, ModelCatalogEntry } from "../types";
+import type { DownloadJob, GGUFInspectResponse, LocalArtifactInfo, ModelCatalogEntry } from "../types";
 
 interface CatalogDownloadsViewProps {
   catalog: ModelCatalogEntry[];
   downloads: DownloadJob[];
+  localArtifacts: LocalArtifactInfo[];
   defaultModelsDir: string;
   offlineMode: boolean;
+  onRefreshCatalog: () => void;
   onRefreshDownloads: () => void;
   onToast: (msg: string, tone?: "ok" | "error") => void;
 }
@@ -15,8 +17,10 @@ interface CatalogDownloadsViewProps {
 export function CatalogDownloadsView({
   catalog,
   downloads,
+  localArtifacts,
   defaultModelsDir,
   offlineMode,
+  onRefreshCatalog,
   onRefreshDownloads,
   onToast,
 }: CatalogDownloadsViewProps) {
@@ -34,20 +38,55 @@ export function CatalogDownloadsView({
   const [hfLoading, setHfLoading] = useState(false);
   const [ggufPath, setGgufPath] = useState("");
   const [ggufInfo, setGgufInfo] = useState<GGUFInspectResponse | null>(null);
+  const [showImportModel, setShowImportModel] = useState(false);
+  const [customModelId, setCustomModelId] = useState("");
+  const [customModelName, setCustomModelName] = useState("");
+  const [customRepo, setCustomRepo] = useState("");
+  const [customParamsB, setCustomParamsB] = useState("7");
+  const [customFileGb, setCustomFileGb] = useState("4.5");
+  const [customLicenseId, setCustomLicenseId] = useState("apache-2.0");
 
-  const handleInspectGguf = async () => {
-    if (!ggufPath.trim()) {
+  const handleImportModel = async () => {
+    try {
+      const saved = await api.createCustomModel({
+        model_id: customModelId.trim(),
+        name: customModelName.trim(),
+        parameters_b: Number(customParamsB) || 7.0,
+        estimated_file_gb: Number(customFileGb) || 4.5,
+        license_id: customLicenseId.trim() || "apache-2.0",
+        license_name: customLicenseId.trim() || "Open License",
+        license_url: "https://opensource.org/licenses/MIT",
+        source_repo: customRepo.trim() || `${customModelId.trim()}/gguf`,
+        description: `User-imported model (${customRepo.trim() || "local"})`,
+      });
+      setCustomModelId("");
+      setCustomModelName("");
+      setCustomRepo("");
+      setShowImportModel(false);
+      onToast(`Registered custom model '${saved.name}' in catalog & Fit Advisor.`);
+      onRefreshCatalog();
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : "Failed to import custom model", "error");
+    }
+  };
+
+  const handleInspectPath = async (pathOverride?: string) => {
+    const target = (pathOverride ?? ggufPath).trim();
+    if (!target) {
       onToast("Enter a local .gguf file path to inspect.", "error");
       return;
     }
+    if (pathOverride) setGgufPath(pathOverride);
     try {
-      const info = await api.inspectGguf(ggufPath.trim());
+      const info = await api.inspectGguf(target);
       setGgufInfo(info);
       onToast(info.valid_gguf ? `Valid GGUF v${info.version} header verified.` : "File does not contain GGUF magic header.", info.valid_gguf ? "ok" : "error");
     } catch (err) {
       onToast(err instanceof Error ? err.message : "GGUF inspection failed", "error");
     }
   };
+
+  const handleInspectGguf = () => handleInspectPath();
 
   const filtered = catalog.filter((entry) => {
     const q = search.trim().toLowerCase();
@@ -125,15 +164,90 @@ export function CatalogDownloadsView({
             Browse verified open-weight metadata offline, inspect licenses before pull, and verify quantization trade-offs.
           </p>
         </div>
-        <button
-          onClick={handleHfSearch}
-          disabled={hfLoading}
-          className="inline-flex items-center gap-2 px-3.5 py-2 rounded-lg bg-obsidian-800 hover:bg-obsidian-700 border border-obsidian-700 text-xs font-medium text-slate-200 disabled:opacity-50"
-        >
-          {offlineMode ? <Lock className="w-3.5 h-3.5 text-amber-400" /> : <Globe className="w-3.5 h-3.5 text-sky-400" />}
-          {hfLoading ? "Querying Hub..." : offlineMode ? "Live HF Lookup (Blocked in Offline Mode)" : "Verify on Hugging Face Hub"}
-        </button>
+        <div className="flex flex-wrap items-center gap-2">
+          <button
+            onClick={() => setShowImportModel((p) => !p)}
+            className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-sky-500/20 hover:bg-sky-500/30 border border-sky-500/40 text-xs font-medium text-sky-300"
+          >
+            <Plus className="w-3.5 h-3.5" />
+            {showImportModel ? "Hide Import Form" : "Import Custom Model"}
+          </button>
+          <button
+            onClick={handleHfSearch}
+            disabled={hfLoading}
+            className="inline-flex items-center gap-2 px-3.5 py-2 rounded-lg bg-obsidian-800 hover:bg-obsidian-700 border border-obsidian-700 text-xs font-medium text-slate-200 disabled:opacity-50"
+          >
+            {offlineMode ? <Lock className="w-3.5 h-3.5 text-amber-400" /> : <Globe className="w-3.5 h-3.5 text-sky-400" />}
+            {hfLoading ? "Querying Hub..." : offlineMode ? "Live HF Lookup (Blocked in Offline Mode)" : "Verify on Hugging Face Hub"}
+          </button>
+        </div>
       </div>
+
+      {showImportModel && (
+        <div className="rounded-xl border border-sky-500/40 bg-obsidian-900/95 p-4 space-y-3">
+          <div className="text-sm font-semibold text-white">Register Custom / Local GGUF Model in Catalog</div>
+          <div className="grid grid-cols-1 md:grid-cols-3 lg:grid-cols-6 gap-2.5">
+            <input
+              type="text"
+              value={customModelId}
+              onChange={(e) => setCustomModelId(e.target.value)}
+              placeholder="model-id (e.g. qwen3-8b)"
+              aria-label="Custom Model ID"
+              className="px-3 py-2 rounded-lg bg-obsidian-950 border border-obsidian-700 text-xs font-mono text-white"
+            />
+            <input
+              type="text"
+              value={customModelName}
+              onChange={(e) => setCustomModelName(e.target.value)}
+              placeholder="Display name"
+              aria-label="Custom Model Name"
+              className="px-3 py-2 rounded-lg bg-obsidian-950 border border-obsidian-700 text-xs text-white"
+            />
+            <input
+              type="text"
+              value={customRepo}
+              onChange={(e) => setCustomRepo(e.target.value)}
+              placeholder="owner/repo-GGUF"
+              aria-label="Custom Source Repo"
+              className="px-3 py-2 rounded-lg bg-obsidian-950 border border-obsidian-700 text-xs font-mono text-white"
+            />
+            <input
+              type="number"
+              step="0.1"
+              value={customParamsB}
+              onChange={(e) => setCustomParamsB(e.target.value)}
+              placeholder="Params B"
+              aria-label="Custom Model Parameters B"
+              className="px-3 py-2 rounded-lg bg-obsidian-950 border border-obsidian-700 text-xs font-mono text-white"
+            />
+            <input
+              type="number"
+              step="0.1"
+              value={customFileGb}
+              onChange={(e) => setCustomFileGb(e.target.value)}
+              placeholder="Size GiB"
+              aria-label="Custom Model Size GiB"
+              className="px-3 py-2 rounded-lg bg-obsidian-950 border border-obsidian-700 text-xs font-mono text-white"
+            />
+            <button
+              onClick={handleImportModel}
+              className="px-3 py-2 rounded-lg bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-semibold text-xs"
+            >
+              Save Model
+            </button>
+          </div>
+          <div className="flex items-center gap-2 text-xs text-slate-400">
+            <label className="font-mono">License ID:</label>
+            <input
+              type="text"
+              value={customLicenseId}
+              onChange={(e) => setCustomLicenseId(e.target.value)}
+              className="px-2 py-1 rounded bg-obsidian-950 border border-obsidian-700 text-xs font-mono text-white w-36"
+            />
+            <span>Custom models integrate directly with Fit Advisor &amp; Download workflow.</span>
+          </div>
+        </div>
+      )}
 
       {/* Filters */}
       <div className="flex flex-wrap gap-3">
@@ -208,6 +322,25 @@ export function CatalogDownloadsView({
                       <span className="px-2 py-0.5 rounded bg-amber-500/15 border border-amber-500/35 text-[11px] font-mono text-amber-300">
                         LICENSE GATE
                       </span>
+                    )}
+                    {entry.is_custom && (
+                      <button
+                        type="button"
+                        onClick={async (e) => {
+                          e.stopPropagation();
+                          try {
+                            await api.deleteCustomModel(entry.model_id);
+                            onToast(`Removed custom model '${entry.model_id}'.`);
+                            onRefreshCatalog();
+                          } catch (err) {
+                            onToast(err instanceof Error ? err.message : "Delete failed", "error");
+                          }
+                        }}
+                        aria-label={`Remove custom model ${entry.model_id}`}
+                        className="p-1 rounded hover:bg-rose-500/20 text-rose-300"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                      </button>
                     )}
                   </div>
                 </div>
@@ -409,6 +542,64 @@ export function CatalogDownloadsView({
                 <div className="text-slate-400 break-all">
                   Size: {ggufInfo.file_size_bytes.toLocaleString()} B · SHA-256: {ggufInfo.sha256}
                 </div>
+                {(ggufInfo.architecture || ggufInfo.model_name || ggufInfo.context_length) && (
+                  <div className="text-sky-300 flex flex-wrap gap-2 pt-0.5">
+                    {ggufInfo.architecture && <span>Arch: {ggufInfo.architecture}</span>}
+                    {ggufInfo.model_name && <span>Name: {ggufInfo.model_name}</span>}
+                    {ggufInfo.context_length && <span>Ctx: {ggufInfo.context_length.toLocaleString()}</span>}
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
+
+          {/* Disk Artifacts Inventory */}
+          <div className="rounded-xl border border-obsidian-700 bg-obsidian-900/90 p-4 space-y-2.5">
+            <h3 className="text-sm font-semibold text-white flex items-center gap-2">
+              <HardDrive className="w-4 h-4 text-emerald-400" />
+              Local Disk Artifacts ({localArtifacts.length})
+            </h3>
+            {localArtifacts.length === 0 ? (
+              <p className="text-xs text-slate-400">No files detected inside {defaultModelsDir}.</p>
+            ) : (
+              <div className="space-y-1.5 max-h-48 overflow-y-auto">
+                {localArtifacts.map((art) => (
+                  <div
+                    key={art.relative_path}
+                    className="flex items-center justify-between gap-2 rounded-lg border border-obsidian-700 bg-obsidian-950 px-3 py-2 text-xs font-mono"
+                  >
+                    <div className="min-w-0 truncate">
+                      <span className="text-white">{art.relative_path}</span>{" "}
+                      <span className="text-slate-400">({art.size_bytes.toLocaleString()} B · {art.artifact_kind})</span>
+                    </div>
+                    <div className="flex items-center gap-2 shrink-0">
+                      {art.artifact_kind === "gguf" && (
+                        <button
+                          type="button"
+                          onClick={() => void handleInspectPath(`${defaultModelsDir}/${art.relative_path}`)}
+                          className="text-sky-300 hover:text-sky-200"
+                        >
+                          Inspect
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        onClick={async () => {
+                          try {
+                            await api.deleteLocalArtifact(art.relative_path);
+                            onToast(`Deleted disk artifact '${art.relative_path}'.`);
+                            onRefreshDownloads();
+                          } catch (err) {
+                            onToast(err instanceof Error ? err.message : "Delete failed", "error");
+                          }
+                        }}
+                        className="text-rose-300 hover:text-rose-200"
+                      >
+                        Delete
+                      </button>
+                    </div>
+                  </div>
+                ))}
               </div>
             )}
           </div>

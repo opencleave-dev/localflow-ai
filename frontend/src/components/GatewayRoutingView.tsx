@@ -2,6 +2,7 @@ import { useState } from "react";
 import { Activity, Check, Copy, GitBranch, KeyRound, Play, Plus, Shield, Trash2 } from "lucide-react";
 import { api } from "../api";
 import type {
+  GatewayArenaResult,
   GatewayConfigPublic,
   GatewayLogEntry,
   GatewayStats,
@@ -10,6 +11,7 @@ import type {
   PrivacyPreference,
   RouteExplainResponse,
   RoutingRule,
+  RuntimeStatus,
   TaskType,
   TokenScope,
 } from "../types";
@@ -20,6 +22,7 @@ interface GatewayRoutingViewProps {
   logs: GatewayLogEntry[];
   config: GatewayConfigPublic | null;
   stats: GatewayStats | null;
+  runtimes: RuntimeStatus[];
   requireLocalhostAuth: boolean;
   onRefresh: () => void;
   onToast: (msg: string, tone?: "ok" | "error") => void;
@@ -31,6 +34,7 @@ export function GatewayRoutingView({
   logs,
   config,
   stats,
+  runtimes,
   requireLocalhostAuth,
   onRefresh,
   onToast,
@@ -59,6 +63,32 @@ export function GatewayRoutingView({
   const [snippetKind, setSnippetKind] = useState<"python" | "curl">("python");
   const [testReply, setTestReply] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
+  const [arenaRuntimeA, setArenaRuntimeA] = useState("simulated");
+  const [arenaModelA, setArenaModelA] = useState("qwen2.5-coder:7b-q4_k_m");
+  const [arenaRuntimeB, setArenaRuntimeB] = useState("simulated");
+  const [arenaModelB, setArenaModelB] = useState("phi-4-mini-3.8b-q4_k_m");
+  const [arenaResults, setArenaResults] = useState<GatewayArenaResult[]>([]);
+  const [arenaRunning, setArenaRunning] = useState(false);
+
+  const handleRunArena = async () => {
+    setArenaRunning(true);
+    try {
+      const results = await api.compareGatewayArena({
+        prompt: testPrompt,
+        candidates: [
+          { runtime_id: arenaRuntimeA, model_id: arenaModelA.trim() },
+          { runtime_id: arenaRuntimeB, model_id: arenaModelB.trim() },
+        ],
+      });
+      setArenaResults(results);
+      onToast("Completed side-by-side Gateway Arena comparison.");
+      onRefresh();
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : "Arena comparison failed", "error");
+    } finally {
+      setArenaRunning(false);
+    }
+  };
 
   const handleExplain = async () => {
     try {
@@ -358,6 +388,104 @@ print(resp.choices[0].message.content)`;
             </pre>
           </div>
         </div>
+      </div>
+
+      {/* Side-by-Side Model Arena */}
+      <div className="rounded-xl border border-obsidian-700 bg-obsidian-900/90 p-5 space-y-4">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <h2 className="text-base font-semibold text-white">Side-by-Side Model Arena (Zero Prompt Storage)</h2>
+            <p className="text-xs text-slate-400">
+              Compare latency and response quality across two runtime/model pairs on the same prompt.
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={handleRunArena}
+            disabled={arenaRunning}
+            className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-sky-500/20 hover:bg-sky-500/30 border border-sky-500/40 text-xs font-medium text-sky-300 disabled:opacity-50"
+          >
+            <Play className="w-3.5 h-3.5" />
+            {arenaRunning ? "Comparing..." : "Compare A vs B"}
+          </button>
+        </div>
+
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+          <div className="flex gap-2">
+            <select
+              value={arenaRuntimeA}
+              onChange={(e) => setArenaRuntimeA(e.target.value)}
+              aria-label="Arena Runtime A"
+              className="px-2.5 py-2 rounded-lg bg-obsidian-950 border border-obsidian-700 text-xs font-mono text-white"
+            >
+              {runtimes.map((rt) => (
+                <option key={rt.runtime_id} value={rt.runtime_id}>
+                  A: {rt.display_name}
+                </option>
+              ))}
+            </select>
+            <input
+              type="text"
+              value={arenaModelA}
+              onChange={(e) => setArenaModelA(e.target.value)}
+              aria-label="Arena Model A"
+              className="flex-1 px-3 py-2 rounded-lg bg-obsidian-950 border border-obsidian-700 text-xs font-mono text-white"
+            />
+          </div>
+          <div className="flex gap-2">
+            <select
+              value={arenaRuntimeB}
+              onChange={(e) => setArenaRuntimeB(e.target.value)}
+              aria-label="Arena Runtime B"
+              className="px-2.5 py-2 rounded-lg bg-obsidian-950 border border-obsidian-700 text-xs font-mono text-white"
+            >
+              {runtimes.map((rt) => (
+                <option key={rt.runtime_id} value={rt.runtime_id}>
+                  B: {rt.display_name}
+                </option>
+              ))}
+            </select>
+            <input
+              type="text"
+              value={arenaModelB}
+              onChange={(e) => setArenaModelB(e.target.value)}
+              aria-label="Arena Model B"
+              className="flex-1 px-3 py-2 rounded-lg bg-obsidian-950 border border-obsidian-700 text-xs font-mono text-white"
+            />
+          </div>
+        </div>
+
+        {arenaResults.length > 0 && (
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+            {arenaResults.map((res, idx) => (
+              <div
+                key={`${res.runtime_id}-${res.model_id}-${idx}`}
+                className="rounded-lg border border-obsidian-700 bg-obsidian-950 p-3.5 space-y-2 text-xs font-mono"
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-white font-semibold">
+                    {res.runtime_id} / {res.model_id}
+                  </span>
+                  <span className={res.run_mode === "simulated" ? "text-amber-300" : "text-emerald-300"}>
+                    {res.run_mode.toUpperCase()}
+                  </span>
+                </div>
+                {res.error ? (
+                  <div className="text-rose-300">{res.error}</div>
+                ) : (
+                  <>
+                    <div className="text-slate-400">
+                      TTFT {res.ttft_ms} ms · {res.tokens_per_sec} tok/s · Total {res.total_duration_ms} ms
+                    </div>
+                    <pre className="text-emerald-200 whitespace-pre-wrap max-h-36 overflow-y-auto">
+                      {res.content}
+                    </pre>
+                  </>
+                )}
+              </div>
+            ))}
+          </div>
+        )}
       </div>
 
       {/* Routing Rules Table + Add Form */}

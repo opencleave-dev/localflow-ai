@@ -85,6 +85,7 @@ jobs:
           uv run localflow probe --json > /dev/null
           uv run localflow advise --profile synthetic-rtx4070-12 --task coding --json > /dev/null
           uv run localflow bench --runtime simulated --model qwen2.5-coder:7b-q4_k_m --profile synthetic-rtx4070-12 --json > /dev/null
+          uv run localflow sweep --runtime simulated --model qwen2.5-coder:7b-q4_k_m --contexts 4096,8192 --markdown > /dev/null
       - name: Boot unified server and verify SPA + API + OpenAI Gateway
         run: |
           uv run localflow serve --host 127.0.0.1 --port 8787 &
@@ -99,6 +100,7 @@ jobs:
           curl -sf http://127.0.0.1:8787/ | grep -q "LocalFlow AI"
           curl -sf http://127.0.0.1:8787/api/v1/hardware | grep -q "profile_id"
           curl -sf http://127.0.0.1:8787/v1/models | grep -q "list"
+          curl -sf http://127.0.0.1:8787/metrics | grep -q "localflow_host_cpu_percent"
 
   security:
     name: Secret Scan & Packaging Hygiene

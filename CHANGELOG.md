@@ -2,6 +2,20 @@
 
 All notable changes to LocalFlow AI are documented in this file.
 
+## [0.3.0] - 2026-12-06
+
+### Added
+- **Deep Bounded GGUF Metadata Parser (`localflow.gguf`)**: Safely decodes early GGUF KV entries (`general.architecture`, `general.name`, `<arch>.context_length`) without loading tensor payloads, exposed in the CLI, API, and Catalog Inspector.
+- **Custom Model Catalog Persistence (`localflow.storage`, `localflow.catalog`, `localflow.api`)**: Upgraded SQLite store to `SCHEMA_VERSION = 3` with `custom_models` persistence (`POST/DELETE /api/v1/catalog/custom`), merged seamlessly into catalog search, downloads, and Fit Advisor ranking.
+- **Multi-Shard Transfers, Companion `mmproj` & Disk Artifact Inventory (`localflow.downloads`, `localflow.api`)**: Added `extra_urls` shard streaming + companion vision projector downloads (`mmproj_url`) with aggregated SHA-256 verification, plus `GET/DELETE /api/v1/downloads/local-files` confined strictly within `models_dir`.
+- **Context-Scaling Benchmark Sweeps & Markdown Reports (`localflow.benchmark`, `localflow.cli`, `localflow.api`)**: Added `POST /api/v1/benchmarks/sweep`, `localflow sweep` CLI command, and `/api/v1/benchmarks/export?format=markdown`.
+- **Side-by-Side Gateway Model Arena (`localflow.api`, `frontend/`)**: Added `POST /api/v1/gateway/compare` to compare multiple `(runtime_id, model_id)` pairs side-by-side on latency and output with zero SQLite prompt persistence.
+- **Prometheus OpenMetrics Exporter (`localflow.metrics`, `localflow.api`)**: Added `GET /metrics` (`text/plain; version=0.0.4`) exposing host CPU/RAM, runtime online gauges, rate-limit ceilings, and gateway latency percentiles.
+- **Cockpit V3 UI (`frontend/`)**: Added Custom Model Import, Local Disk Artifacts inventory with quick-inspect & delete, Benchmark Context Sweep (`4K/8K/16K`) runner & Markdown export, Side-by-Side Gateway Arena, AMD ROCm & Apple MLX Support Matrix rows, and Prometheus `/metrics` preview.
+
+### Security
+- **Zero Open npm Vulnerabilities (`frontend/`)**: Upgraded `vitest` (`^4.1.12`), `@vitest/mocker` (`^4.1.12`), and `vite` (`^6.4.6`) to eliminate all 15 open Dependabot/npm advisories (`npm audit`: 0 vulnerabilities).
+
 ## [0.2.1] - 2026-12-05
 
 ### Security & Reliability

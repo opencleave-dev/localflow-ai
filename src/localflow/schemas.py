@@ -132,6 +132,8 @@ class QuantizationVariant(BaseModel):
     sha256: str | None = None
     download_url: str | None = None
     ollama_tag: str | None = None
+    extra_urls: list[str] = Field(default_factory=list)
+    mmproj_url: str | None = None
 
 
 class ModelCatalogEntry(BaseModel):
@@ -150,7 +152,8 @@ class ModelCatalogEntry(BaseModel):
     requires_license_acceptance: bool = True
     source_repo: str
     source_url: str
-    verified_source: Literal["curated_offline", "huggingface_api"] = "curated_offline"
+    verified_source: Literal["curated_offline", "huggingface_api", "user_custom"] = "curated_offline"
+    is_custom: bool = False
     description: str
     kv_layers: int
     kv_heads: int
@@ -213,6 +216,8 @@ class DownloadRequest(BaseModel):
     destination_dir: str
     accepted_license_id: str | None = None
     simulate: bool = False
+    extra_urls: list[str] = Field(default_factory=list)
+    mmproj_url: str | None = None
 
 
 class DownloadJob(BaseModel):
@@ -233,6 +238,8 @@ class DownloadJob(BaseModel):
     created_at: datetime
     updated_at: datetime
     error: str | None = None
+    shard_count: int = 1
+    mmproj_downloaded: bool = False
 
 
 class BenchmarkSuiteInfo(BaseModel):
@@ -464,6 +471,9 @@ class GGUFInspectResponse(BaseModel):
     tensor_count: int
     metadata_kv_count: int
     valid_gguf: bool
+    architecture: str | None = None
+    model_name: str | None = None
+    context_length: int | None = None
 
 
 class TelemetryHistoryPoint(BaseModel):
@@ -484,3 +494,73 @@ class GatewayStats(BaseModel):
     p95_latency_ms: float
     rate_limit_rpm: int
     by_runtime: dict[str, int] = Field(default_factory=dict)
+
+
+def _default_tasks() -> list[TaskType]:
+    return ["chat", "coding"]
+
+
+class CustomModelCreate(BaseModel):
+    model_id: str = Field(min_length=2, max_length=64, pattern=r"^[a-z0-9._-]+$")
+    name: str = Field(min_length=2, max_length=100)
+    provider: str = Field(default="Hugging Face / Custom", min_length=2, max_length=64)
+    parameters_b: float = Field(gt=0.05, le=2000.0)
+    modalities: list[str] = Field(default_factory=lambda: ["text"])
+    tasks: list[TaskType] = Field(default_factory=_default_tasks)
+    max_context: int = Field(default=32768, ge=512, le=1048576)
+    license_id: str = Field(min_length=2, max_length=64)
+    license_name: str = Field(min_length=2, max_length=120)
+    license_url: str = Field(min_length=8, max_length=256)
+    requires_license_acceptance: bool = False
+    source_repo: str = Field(min_length=2, max_length=160)
+    description: str = Field(min_length=4, max_length=400)
+    kv_layers: int = Field(default=32, ge=1, le=256)
+    kv_heads: int = Field(default=8, ge=1, le=128)
+    head_dim: int = Field(default=128, ge=16, le=512)
+    quant: str = Field(default="Q4_K_M", min_length=2, max_length=32)
+    estimated_file_gb: float = Field(gt=0.05, le=2000.0)
+    supported_runtimes: list[str] = Field(default_factory=lambda: ["ollama", "llamacpp", "simulated"])
+    download_url: str | None = None
+    extra_urls: list[str] = Field(default_factory=list)
+    mmproj_url: str | None = None
+    sha256: str | None = None
+
+
+class LocalArtifactInfo(BaseModel):
+    filename: str
+    relative_path: str
+    size_bytes: int
+    modified_at: datetime
+    artifact_kind: Literal["gguf", "sim_manifest", "mmproj", "other"]
+
+
+class BenchmarkSweepRequest(BaseModel):
+    runtime_id: str
+    model_id: str
+    quant: str = "Q4_K_M"
+    suite_id: str = "coding_python_algo"
+    contexts: list[int] = Field(default_factory=lambda: [4096, 8192, 16384], min_length=1, max_length=6)
+    hardware_profile_id: str | None = None
+
+
+class GatewayArenaCandidate(BaseModel):
+    runtime_id: str
+    model_id: str
+
+
+class GatewayArenaRequest(BaseModel):
+    prompt: str = Field(min_length=1, max_length=16000)
+    candidates: list[GatewayArenaCandidate] = Field(min_length=2, max_length=4)
+    max_tokens: int = Field(default=160, ge=16, le=4096)
+    temperature: float = Field(default=0.0, ge=0.0, le=2.0)
+
+
+class GatewayArenaResult(BaseModel):
+    runtime_id: str
+    model_id: str
+    run_mode: RunMode | Literal["error"]
+    content: str
+    ttft_ms: float | None = None
+    tokens_per_sec: float | None = None
+    total_duration_ms: float | None = None
+    error: str | None = None

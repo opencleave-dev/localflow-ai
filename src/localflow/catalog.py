@@ -8,7 +8,7 @@ from typing import Any
 
 import httpx
 
-from localflow.schemas import ModelCatalogEntry, QuantizationVariant
+from localflow.schemas import CustomModelCreate, ModelCatalogEntry, QuantizationVariant
 
 
 class OfflineModeBlockedError(Exception):
@@ -22,9 +22,17 @@ class LicenseValidationError(Exception):
 _DATA_FILE = Path(__file__).resolve().parent / "data" / "catalog.json"
 
 
-def load_offline_catalog() -> list[ModelCatalogEntry]:
+def load_offline_catalog(
+    extra_entries: list[ModelCatalogEntry] | None = None,
+) -> list[ModelCatalogEntry]:
     raw = json.loads(_DATA_FILE.read_text(encoding="utf-8"))
-    return [ModelCatalogEntry.model_validate(item) for item in raw]
+    base = [ModelCatalogEntry.model_validate(item) for item in raw]
+    if extra_entries:
+        seen = {e.model_id for e in base}
+        for custom in extra_entries:
+            if custom.model_id not in seen:
+                base.append(custom)
+    return base
 
 
 def search_offline_catalog(
@@ -33,8 +41,9 @@ def search_offline_catalog(
     modality: str | None = None,
     license_id: str | None = None,
     runtime_id: str | None = None,
+    extra_entries: list[ModelCatalogEntry] | None = None,
 ) -> list[ModelCatalogEntry]:
-    entries = load_offline_catalog()
+    entries = load_offline_catalog(extra_entries=extra_entries)
     q = (query or "").strip().lower()
     results: list[ModelCatalogEntry] = []
     for entry in entries:
@@ -58,11 +67,57 @@ def search_offline_catalog(
     return results
 
 
-def get_catalog_entry(model_id: str) -> ModelCatalogEntry | None:
-    for entry in load_offline_catalog():
+def get_catalog_entry(
+    model_id: str,
+    extra_entries: list[ModelCatalogEntry] | None = None,
+) -> ModelCatalogEntry | None:
+    for entry in load_offline_catalog(extra_entries=extra_entries):
         if entry.model_id == model_id:
             return entry
     return None
+
+
+def build_custom_catalog_entry(req: CustomModelCreate) -> ModelCatalogEntry:
+    bpw = 4.85 if "Q4" in req.quant.upper() else (8.5 if "Q8" in req.quant.upper() else 16.0)
+    return ModelCatalogEntry(
+        model_id=req.model_id,
+        name=req.name,
+        provider=req.provider,
+        parameters_b=req.parameters_b,
+        active_parameters_b=req.parameters_b,
+        is_moe=False,
+        modalities=req.modalities,
+        tasks=req.tasks,
+        max_context=req.max_context,
+        license_id=req.license_id,
+        license_name=req.license_name,
+        license_url=req.license_url,
+        requires_license_acceptance=req.requires_license_acceptance,
+        source_repo=req.source_repo,
+        source_url=f"https://huggingface.co/{req.source_repo}",
+        verified_source="user_custom",
+        is_custom=True,
+        description=req.description,
+        kv_layers=req.kv_layers,
+        kv_heads=req.kv_heads,
+        head_dim=req.head_dim,
+        variants=[
+            QuantizationVariant(
+                quant=req.quant,
+                format="gguf",
+                bits_per_weight=bpw,
+                estimated_file_gb=req.estimated_file_gb,
+                supported_runtimes=req.supported_runtimes,
+                quality_note=f"User-imported {req.quant} build.",
+                speed_note="Custom registered model variant.",
+                sha256=req.sha256,
+                download_url=req.download_url,
+                extra_urls=req.extra_urls,
+                mmproj_url=req.mmproj_url,
+            )
+        ],
+        tags=["custom", *req.tasks],
+    )
 
 
 def validate_license_for_download(
