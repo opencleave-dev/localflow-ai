@@ -12,6 +12,7 @@ from localflow.schemas import GGUFInspectResponse
 
 _MAX_KV_SCAN = 256
 _MAX_STRING_BYTES = 4096
+_MAX_SCALAR_ARRAY_SKIP = 256
 _SCALAR_SIZES: dict[int, tuple[str, int]] = {
     0: ("<B", 1),
     1: ("<b", 1),
@@ -24,6 +25,25 @@ _SCALAR_SIZES: dict[int, tuple[str, int]] = {
     10: ("<Q", 8),
     11: ("<q", 8),
     12: ("<d", 8),
+}
+_FILE_TYPE_MAP: dict[int, str] = {
+    0: "F32",
+    1: "F16",
+    2: "Q4_0",
+    3: "Q4_1",
+    7: "Q8_0",
+    8: "Q5_0",
+    9: "Q5_1",
+    10: "Q2_K",
+    11: "Q3_K_S",
+    12: "Q3_K_M",
+    13: "Q3_K_L",
+    14: "Q4_K_S",
+    15: "Q4_K_M",
+    16: "Q5_K_S",
+    17: "Q5_K_M",
+    18: "Q6_K",
+    30: "BF16",
 }
 
 
@@ -52,10 +72,11 @@ def _read_gguf_string(handle: BinaryIO) -> str | None:
 def _parse_early_kv_metadata(
     target: Path,
     metadata_kv_count: int,
-) -> tuple[str | None, str | None, int | None]:
-    """Decode architecture, name, and context_length safely from early GGUF KV entries."""
+) -> tuple[str | None, str | None, int | None, str | None]:
+    """Decode architecture, name, context_length, and file_type from early GGUF KV entries."""
     architecture: str | None = None
     model_name: str | None = None
+    quantization: str | None = None
     context_candidates: dict[str, int] = {}
 
     with contextlib.suppress(OSError, struct.error), target.open("rb") as handle:
@@ -81,11 +102,24 @@ def _parse_early_kv_metadata(
                 if raw is None:
                     break
                 (scalar,) = struct.unpack(fmt, raw)
-                if isinstance(scalar, int) and key.endswith(".context_length"):
-                    prefix = key.split(".", 1)[0]
-                    context_candidates[prefix] = int(scalar)
+                if isinstance(scalar, int):
+                    if key.endswith(".context_length"):
+                        prefix = key.split(".", 1)[0]
+                        context_candidates[prefix] = int(scalar)
+                    elif key == "general.file_type":
+                        quantization = _FILE_TYPE_MAP.get(int(scalar), f"ftype-{scalar}")
+            elif vtype == 9:
+                # Safely skip small scalar arrays while halting before tokenizer vocab arrays
+                arr_hdr = _read_exact(handle, 12)
+                if arr_hdr is None:
+                    break
+                elem_type, arr_len = struct.unpack("<IQ", arr_hdr)
+                if elem_type not in _SCALAR_SIZES or arr_len > _MAX_SCALAR_ARRAY_SKIP:
+                    break
+                _, elem_size = _SCALAR_SIZES[elem_type]
+                if _read_exact(handle, arr_len * elem_size) is None:
+                    break
             else:
-                # Stop safely before tokenizer arrays or unknown nested structures
                 break
 
     ctx_len: int | None = None
@@ -93,7 +127,7 @@ def _parse_early_kv_metadata(
         ctx_len = context_candidates[architecture]
     elif context_candidates:
         ctx_len = next(iter(context_candidates.values()))
-    return architecture, model_name, ctx_len
+    return architecture, model_name, ctx_len, quantization
 
 
 def inspect_gguf_file(raw_path: str, allowed_dir: Path | None = None) -> GGUFInspectResponse:
@@ -145,7 +179,9 @@ def inspect_gguf_file(raw_path: str, allowed_dir: Path | None = None) -> GGUFIns
         while chunk := handle.read(1024 * 1024):
             hasher.update(chunk)
 
-    architecture, model_name, context_length = _parse_early_kv_metadata(target, metadata_kv_count)
+    architecture, model_name, context_length, quantization = _parse_early_kv_metadata(
+        target, metadata_kv_count
+    )
     return GGUFInspectResponse(
         file_path=str(target),
         file_size_bytes=file_size,
@@ -158,4 +194,5 @@ def inspect_gguf_file(raw_path: str, allowed_dir: Path | None = None) -> GGUFIns
         architecture=architecture,
         model_name=model_name,
         context_length=context_length,
+        quantization=quantization,
     )

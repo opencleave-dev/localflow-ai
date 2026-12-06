@@ -155,6 +155,7 @@ class DownloadManager:
     ) -> None:
         dest = Path(job.destination_path)
         part_path = Path(f"{dest}.part")
+        tracked_parts: list[Path] = [part_path]
         hasher = hashlib.sha256()
 
         try:
@@ -242,9 +243,13 @@ class DownloadManager:
                 self.store.save_download_job(job)
                 return
 
-            # Direct HTTP download with Range resume + optional multi-shard & companion mmproj transfers
+            # Direct HTTP download with Range resume + multi-shard & atomic mmproj transfers
             if download_url:
                 shard_urls = [download_url, *(extra_urls or [])]
+                for url in [*shard_urls, *([mmproj_url] if mmproj_url else [])]:
+                    if not url.startswith(("http://", "https://")):
+                        raise DownloadValidationError("Artifact URLs must start with http:// or https://.")
+
                 client = self._http_client or httpx.AsyncClient(timeout=300.0, follow_redirects=True)
                 close_client = self._http_client is None
                 try:
@@ -291,6 +296,7 @@ class DownloadManager:
                                 dest.parent / f"{dest.stem}-{idx:05d}-of-{total_shards:05d}{dest.suffix}"
                             )
                             shard_part = Path(f"{shard_file}.part")
+                            tracked_parts.append(shard_part)
                             shard_targets.append((shard_part, shard_file))
                             async with client.stream("GET", url) as resp:
                                 resp.raise_for_status()
@@ -313,11 +319,16 @@ class DownloadManager:
 
                     if mmproj_url:
                         mmproj_dest = dest.parent / f"{job.model_id}.mmproj.gguf"
+                        mmproj_part = Path(f"{mmproj_dest}.part")
+                        tracked_parts.append(mmproj_part)
                         async with client.stream("GET", mmproj_url) as mm_resp:
                             mm_resp.raise_for_status()
-                            with mmproj_dest.open("wb") as mm_handle:
+                            with mmproj_part.open("wb") as mm_handle:
                                 async for mm_chunk in mm_resp.aiter_bytes(chunk_size=65536):
+                                    if self._cancel_flags.get(job.job_id):
+                                        raise asyncio.CancelledError("Download cancelled by user.")
                                     mm_handle.write(mm_chunk)
+                        mmproj_part.replace(mmproj_dest)
                         job.mmproj_downloaded = True
                 finally:
                     if close_client:
@@ -340,15 +351,17 @@ class DownloadManager:
             )
 
         except asyncio.CancelledError:
-            if part_path.exists():
-                part_path.unlink(missing_ok=True)
+            for tp in tracked_parts:
+                if tp.exists():
+                    tp.unlink(missing_ok=True)
             job.status = "cancelled"
-            job.error = "Cancelled by user; partial temporary file removed."
+            job.error = "Cancelled by user; partial temporary files removed."
             job.updated_at = datetime.now(UTC)
             self.store.save_download_job(job)
         except Exception as exc:
-            if part_path.exists():
-                part_path.unlink(missing_ok=True)
+            for tp in tracked_parts:
+                if tp.exists():
+                    tp.unlink(missing_ok=True)
             job.status = "failed"
             job.error = str(exc)
             job.updated_at = datetime.now(UTC)

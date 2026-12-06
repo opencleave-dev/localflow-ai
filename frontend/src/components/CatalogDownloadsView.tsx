@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { CheckCircle2, Copy, Download, FileCode2, Globe, HardDrive, Lock, Plus, Search, ShieldAlert, Trash2, XCircle } from "lucide-react";
+import { CheckCircle2, Copy, Download, FileCode2, Globe, HardDrive, Lock, Plus, RefreshCw, Search, ShieldAlert, Trash2, XCircle } from "lucide-react";
 import { api } from "../api";
 import type { DownloadJob, GGUFInspectResponse, LocalArtifactInfo, ModelCatalogEntry } from "../types";
 
@@ -280,14 +280,36 @@ export function CatalogDownloadsView({
         <div className="rounded-xl border border-sky-500/35 bg-sky-500/10 p-4 space-y-2">
           <div className="text-xs font-mono uppercase text-sky-300">Live Hugging Face Hub Metadata</div>
           <div className="grid grid-cols-1 md:grid-cols-2 gap-2 text-xs">
-            {hfResults.map((item) => (
-              <div key={String(item.repo_id)} className="rounded bg-obsidian-950/70 p-2.5 border border-obsidian-700">
-                <div className="font-mono text-white">{String(item.repo_id)}</div>
-                <div className="text-slate-400 mt-0.5">
-                  License: {String(item.license)} · Downloads: {Number(item.downloads ?? 0).toLocaleString()}
+            {hfResults.map((item) => {
+              const repoId = String(item.repo_id || "");
+              const safeId = repoId.toLowerCase().replace(/[^a-z0-9._-]+/g, "-").replace(/^-|-$/g, "").slice(0, 48);
+              return (
+                <div key={repoId} className="rounded bg-obsidian-950/70 p-2.5 border border-obsidian-700 flex items-center justify-between gap-2">
+                  <div className="min-w-0">
+                    <div className="font-mono text-white truncate">{repoId}</div>
+                    <div className="text-slate-400 mt-0.5">
+                      License: {String(item.license)} · Downloads: {Number(item.downloads ?? 0).toLocaleString()}
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setCustomModelId(safeId);
+                      setCustomModelName(repoId.split("/").pop() || safeId);
+                      setCustomRepo(repoId);
+                      if (item.license && String(item.license) !== "unspecified") {
+                        setCustomLicenseId(String(item.license));
+                      }
+                      setShowImportModel(true);
+                      onToast(`Loaded '${repoId}' into Custom Model Import form.`);
+                    }}
+                    className="px-2 py-1 rounded bg-sky-500/20 hover:bg-sky-500/30 border border-sky-500/40 text-[11px] font-mono text-sky-300 shrink-0"
+                  >
+                    Pre-fill Import
+                  </button>
                 </div>
-              </div>
-            ))}
+              );
+            })}
           </div>
         </div>
       )}
@@ -542,9 +564,10 @@ export function CatalogDownloadsView({
                 <div className="text-slate-400 break-all">
                   Size: {ggufInfo.file_size_bytes.toLocaleString()} B · SHA-256: {ggufInfo.sha256}
                 </div>
-                {(ggufInfo.architecture || ggufInfo.model_name || ggufInfo.context_length) && (
+                {(ggufInfo.architecture || ggufInfo.model_name || ggufInfo.context_length || ggufInfo.quantization) && (
                   <div className="text-sky-300 flex flex-wrap gap-2 pt-0.5">
                     {ggufInfo.architecture && <span>Arch: {ggufInfo.architecture}</span>}
+                    {ggufInfo.quantization && <span>Quant: {ggufInfo.quantization}</span>}
                     {ggufInfo.model_name && <span>Name: {ggufInfo.model_name}</span>}
                     {ggufInfo.context_length && <span>Ctx: {ggufInfo.context_length.toLocaleString()}</span>}
                   </div>
@@ -555,10 +578,20 @@ export function CatalogDownloadsView({
 
           {/* Disk Artifacts Inventory */}
           <div className="rounded-xl border border-obsidian-700 bg-obsidian-900/90 p-4 space-y-2.5">
-            <h3 className="text-sm font-semibold text-white flex items-center gap-2">
-              <HardDrive className="w-4 h-4 text-emerald-400" />
-              Local Disk Artifacts ({localArtifacts.length})
-            </h3>
+            <div className="flex items-center justify-between gap-2">
+              <h3 className="text-sm font-semibold text-white flex items-center gap-2">
+                <HardDrive className="w-4 h-4 text-emerald-400" />
+                Local Disk Artifacts ({localArtifacts.length})
+              </h3>
+              <button
+                type="button"
+                onClick={onRefreshDownloads}
+                aria-label="Refresh disk artifacts"
+                className="inline-flex items-center gap-1 text-[11px] font-mono text-slate-400 hover:text-white"
+              >
+                <RefreshCw className="w-3 h-3" /> Refresh
+              </button>
+            </div>
             {localArtifacts.length === 0 ? (
               <p className="text-xs text-slate-400">No files detected inside {defaultModelsDir}.</p>
             ) : (

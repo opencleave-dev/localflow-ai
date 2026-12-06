@@ -474,6 +474,7 @@ class GGUFInspectResponse(BaseModel):
     architecture: str | None = None
     model_name: str | None = None
     context_length: int | None = None
+    quantization: str | None = None
 
 
 class TelemetryHistoryPoint(BaseModel):

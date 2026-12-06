@@ -2,6 +2,14 @@
 
 All notable changes to LocalFlow AI are documented in this file.
 
+## [0.3.1] - 2026-12-06
+
+### Improved & Hardened
+- **Multi-Shard `.part` Cleanup & Atomic `mmproj` (`localflow.downloads`)**: Tracked all multi-shard and vision projector temporary `.part` files across failure and cancellation paths so zero partial files remain on disk, plus enforced `http://`/`https://` download URL validation.
+- **Extended GGUF Metadata Inspector (`localflow.gguf`, `localflow.cli`, `frontend/`)**: Added `general.file_type` quantization mapping (`Q4_K_M`, `Q8_0`, `F16`, `BF16`, etc.) and bounded skipping over small scalar arrays (`<= 256` items) without stalling before context metadata.
+- **Concurrent Gateway Arena & Authenticated `/metrics` (`localflow.api`)**: Parallelized Arena candidate evaluations via `asyncio.gather()` with fastest-TPS highlighting in the UI, enforced `read`-scope Bearer auth on `GET /metrics` when auth is enabled, and added license/URL validation on `POST /api/v1/catalog/custom`.
+- **Catalog & Downloads Ergonomics (`frontend/`)**: Added 1-click `Pre-fill Import` on Hugging Face Hub search cards and a `Refresh` trigger for Local Disk Artifacts.
+
 ## [0.3.0] - 2026-12-06
 
 ### Added

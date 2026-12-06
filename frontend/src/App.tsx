@@ -72,7 +72,7 @@ export function App() {
   const [telemetryHistory, setTelemetryHistory] = useState<TelemetryHistoryPoint[]>([]);
   const [customRuntimes, setCustomRuntimes] = useState<CustomRuntimeConfig[]>([]);
   const [gatewayStats, setGatewayStats] = useState<GatewayStats | null>(null);
-  const [appVersion, setAppVersion] = useState("0.3.0");
+  const [appVersion, setAppVersion] = useState("0.3.1");
   const [rules, setRules] = useState<RoutingRule[]>([]);
   const [tokens, setTokens] = useState<GatewayTokenPublic[]>([]);
   const [logs, setLogs] = useState<GatewayLogEntry[]>([]);

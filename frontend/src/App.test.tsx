@@ -81,7 +81,7 @@ describe("LocalFlow Cockpit UI", () => {
           return json({
             status: "ok",
             service: "localflow-ai",
-            version: "0.3.0",
+            version: "0.3.1",
             offline_mode: true,
             bind_host: "127.0.0.1",
           });
@@ -281,7 +281,7 @@ describe("LocalFlow Cockpit UI", () => {
     await waitFor(() => {
       expect(screen.getByText("Local Operations Cockpit")).toBeInTheDocument();
     });
-    expect(screen.getByText("v0.3.0")).toBeInTheDocument();
+    expect(screen.getByText("v0.3.1")).toBeInTheDocument();
     expect(screen.getByText("OFFLINE MODE")).toBeInTheDocument();
     expect(screen.getByText("Unsupported on host")).toBeInTheDocument();
     expect(screen.getByLabelText("CPU Telemetry Sparkline")).toBeInTheDocument();
@@ -304,6 +304,7 @@ describe("LocalFlow Cockpit UI", () => {
     expect(screen.getByText("LAN mode confines to models_dir")).toBeInTheDocument();
     expect(screen.getByRole("button", { name: /Import Custom Model/i })).toBeInTheDocument();
     expect(screen.getByText(/Local Disk Artifacts/i)).toBeInTheDocument();
+    expect(screen.getByLabelText("Refresh disk artifacts")).toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: /Download Q4_K_M/i }));
     await waitFor(() => {
       expect(screen.getByText("License acceptance required.")).toBeInTheDocument();

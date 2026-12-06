@@ -241,7 +241,9 @@ export const api = {
       body: JSON.stringify(body),
     }),
   getPrometheusMetrics: async (): Promise<string> => {
-    const resp = await fetch("/metrics");
+    const resp = await fetch("/metrics", {
+      headers: sessionBearerToken ? { Authorization: `Bearer ${sessionBearerToken}` } : {},
+    });
     if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
     return resp.text();
   },

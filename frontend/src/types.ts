@@ -405,6 +405,7 @@ export interface GGUFInspectResponse {
   architecture?: string | null;
   model_name?: string | null;
   context_length?: number | null;
+  quantization?: string | null;
 }
 
 export interface CustomModelCreate {

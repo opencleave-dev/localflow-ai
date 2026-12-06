@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import ipaddress
 import json
 import math
@@ -453,6 +454,21 @@ def create_app(
             )
         if not body.license_url.startswith("https://"):
             raise HTTPException(status_code=400, detail="License URL must start with https://.")
+        norm_lic = body.license_id.strip().lower()
+        if norm_lic in {"unknown", "unspecified", "none", "proprietary-unverified"}:
+            raise HTTPException(
+                status_code=422,
+                detail=f"Invalid open license identifier '{body.license_id}'.",
+            )
+        for url in [
+            *([body.download_url] if body.download_url else []),
+            *body.extra_urls,
+            *([body.mmproj_url] if body.mmproj_url else []),
+        ]:
+            if not url.startswith(("http://", "https://")):
+                raise HTTPException(
+                    status_code=400, detail="Download URLs must start with http:// or https://."
+                )
         entry = build_custom_catalog_entry(body)
         return app_state.store.save_custom_model(entry)
 
@@ -904,26 +920,23 @@ def create_app(
         app_state: AppState = Depends(get_state),
     ) -> list[GatewayArenaResult]:
         app_state.record_inference_hit()
-        results: list[GatewayArenaResult] = []
         messages = [{"role": "user", "content": body.prompt}]
-        for cand in body.candidates:
-            adapter = app_state.registry.get(cand.runtime_id)
+
+        async def _eval_candidate(cand_runtime: str, cand_model: str) -> GatewayArenaResult:
+            adapter = app_state.registry.get(cand_runtime)
             if not adapter:
-                results.append(
-                    GatewayArenaResult(
-                        runtime_id=cand.runtime_id,
-                        model_id=cand.model_id,
-                        run_mode="error",
-                        content="",
-                        error=f"Runtime '{cand.runtime_id}' is not registered.",
-                    )
+                return GatewayArenaResult(
+                    runtime_id=cand_runtime,
+                    model_id=cand_model,
+                    run_mode="error",
+                    content="",
+                    error=f"Runtime '{cand_runtime}' is not registered.",
                 )
-                continue
             run_mode: str = "simulated" if adapter.is_simulated else "real"
             t0 = time.perf_counter()
             try:
                 resp = await adapter.chat_completion(
-                    model=cand.model_id,
+                    model=cand_model,
                     messages=messages,
                     max_tokens=body.max_tokens,
                     temperature=body.temperature,
@@ -938,7 +951,7 @@ def create_app(
                         endpoint="/api/v1/gateway/compare",
                         rule_id="arena",
                         runtime_id=adapter.runtime_id,
-                        model_id=cand.model_id,
+                        model_id=cand_model,
                         run_mode=run_mode,  # type: ignore[arg-type]
                         status_code=200,
                         latency_ms=elapsed_ms,
@@ -946,30 +959,29 @@ def create_app(
                         completion_tokens=usage.get("completion_tokens"),
                     )
                 )
-                results.append(
-                    GatewayArenaResult(
-                        runtime_id=adapter.runtime_id,
-                        model_id=cand.model_id,
-                        run_mode=run_mode,  # type: ignore[arg-type]
-                        content=str(resp.get("content", "")),
-                        ttft_ms=float(timings.get("ttft_ms") or 0.0),
-                        tokens_per_sec=float(timings.get("tokens_per_sec") or 0.0),
-                        total_duration_ms=float(timings.get("total_duration_ms") or elapsed_ms),
-                    )
+                return GatewayArenaResult(
+                    runtime_id=adapter.runtime_id,
+                    model_id=cand_model,
+                    run_mode=run_mode,  # type: ignore[arg-type]
+                    content=str(resp.get("content", "")),
+                    ttft_ms=float(timings.get("ttft_ms") or 0.0),
+                    tokens_per_sec=float(timings.get("tokens_per_sec") or 0.0),
+                    total_duration_ms=float(timings.get("total_duration_ms") or elapsed_ms),
                 )
             except RuntimeAdapterError as exc:
-                results.append(
-                    GatewayArenaResult(
-                        runtime_id=adapter.runtime_id,
-                        model_id=cand.model_id,
-                        run_mode="error",
-                        content="",
-                        error=str(exc),
-                    )
+                return GatewayArenaResult(
+                    runtime_id=adapter.runtime_id,
+                    model_id=cand_model,
+                    run_mode="error",
+                    content="",
+                    error=str(exc),
                 )
-        return results
 
-    @app.get("/metrics")
+        return list(
+            await asyncio.gather(*[_eval_candidate(c.runtime_id, c.model_id) for c in body.candidates])
+        )
+
+    @app.get("/metrics", dependencies=[Depends(verify_gateway_auth)])
     async def prometheus_metrics(app_state: AppState = Depends(get_state)) -> PlainTextResponse:
         runtimes = await app_state.registry.probe_all()
         hardware = app_state.current_hardware()

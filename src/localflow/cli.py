@@ -294,7 +294,10 @@ def cmd_inspect_gguf(
     if json_output:
         typer.echo(info.model_dump_json(indent=2))
         return
-    meta = f" arch={info.architecture or '-'} name={info.model_name or '-'} ctx={info.context_length or '-'}"
+    meta = (
+        f" arch={info.architecture or '-'} name={info.model_name or '-'}"
+        f" ctx={info.context_length or '-'} quant={info.quantization or '-'}"
+    )
     console.print(
         f"GGUF valid=[bold]{info.valid_gguf}[/bold] magic={info.magic} version={info.version} "
         f"tensors={info.tensor_count} kv={info.metadata_kv_count}{meta} sha256={info.sha256}"

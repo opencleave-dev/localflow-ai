@@ -29,12 +29,15 @@ def test_gguf_kv_metadata_decoder(tmp_path: Path) -> None:
         [
             _pack_gguf_str("general.architecture") + struct.pack("<I", 8) + _pack_gguf_str("qwen2"),
             _pack_gguf_str("general.name") + struct.pack("<I", 8) + _pack_gguf_str("Qwen2.5-Test-7B"),
+            _pack_gguf_str("general.file_type") + struct.pack("<II", 4, 15),
+            # Small scalar uint32 array (2 elements) should be skipped without blocking context_length
+            _pack_gguf_str("general.dummy_ints") + struct.pack("<IIQII", 9, 4, 2, 11, 22),
             _pack_gguf_str("qwen2.context_length") + struct.pack("<II", 4, 32768),
             # Simulated tokenizer array marker to confirm bounded stop before array payload
             _pack_gguf_str("tokenizer.ggml.tokens") + struct.pack("<IIQ", 9, 8, 1),
         ]
     )
-    header = struct.pack("<4sIQQ", b"GGUF", 3, 128, 4)
+    header = struct.pack("<4sIQQ", b"GGUF", 3, 128, 6)
     sample = tmp_path / "qwen-meta.gguf"
     sample.write_bytes(header + kv_entries + b"\x00" * 32)
 
@@ -42,6 +45,7 @@ def test_gguf_kv_metadata_decoder(tmp_path: Path) -> None:
     assert info.valid_gguf is True
     assert info.architecture == "qwen2"
     assert info.model_name == "Qwen2.5-Test-7B"
+    assert info.quantization == "Q4_K_M"
     assert info.context_length == 32768
 
 
@@ -201,3 +205,96 @@ def test_benchmark_sweep_markdown_gateway_arena_and_metrics(tmp_path: Path) -> N
         assert "localflow_host_cpu_percent" in prom.text
         assert "localflow_benchmarks_total" in prom.text
         assert sentinel not in prom.text
+
+
+def test_v31_security_and_multishard_failure_cleanup(tmp_path: Path) -> None:
+    cfg = Settings(data_dir=tmp_path / "data", models_dir=tmp_path / "models")
+    with TestClient(create_app(cfg)) as client:
+        # Custom catalog rejects invalid license and non-http URLs
+        bad_lic = client.post(
+            "/api/v1/catalog/custom",
+            json={
+                "model_id": "bad-lic-model",
+                "name": "Bad License",
+                "parameters_b": 3.0,
+                "estimated_file_gb": 2.0,
+                "license_id": "unknown",
+                "license_name": "Unknown",
+                "license_url": "https://example.invalid/lic",
+                "source_repo": "org/bad",
+                "description": "Invalid license check",
+            },
+        )
+        assert bad_lic.status_code == 422
+
+        bad_url = client.post(
+            "/api/v1/catalog/custom",
+            json={
+                "model_id": "bad-url-model",
+                "name": "Bad URL",
+                "parameters_b": 3.0,
+                "estimated_file_gb": 2.0,
+                "license_id": "mit",
+                "license_name": "MIT",
+                "license_url": "https://opensource.org/licenses/MIT",
+                "source_repo": "org/badurl",
+                "description": "Invalid scheme check",
+                "download_url": "file:///etc/passwd",
+            },
+        )
+        assert bad_url.status_code == 400
+
+        # /metrics requires Bearer auth when auth enforcement is turned on
+        read_tok = client.post("/api/v1/gateway/tokens", json={"label": "prom", "scope": "read"}).json()[
+            "plaintext_token"
+        ]
+        client.post("/api/v1/gateway/auth-policy?require_auth_on_localhost=true")
+        assert client.get("/metrics").status_code == 401
+        assert client.get("/metrics", headers={"Authorization": f"Bearer {read_tok}"}).status_code == 200
+
+
+@pytest.mark.asyncio
+async def test_multishard_failure_removes_all_part_files(tmp_path: Path) -> None:
+    store = LocalFlowStore(tmp_path / "db.sqlite")
+    from localflow.catalog import build_custom_catalog_entry
+
+    store.save_custom_model(
+        build_custom_catalog_entry(
+            CustomModelCreate(
+                model_id="failing-shards",
+                name="Failing Shards",
+                parameters_b=7.0,
+                estimated_file_gb=4.5,
+                license_id="mit",
+                license_name="MIT",
+                license_url="https://opensource.org/licenses/MIT",
+                source_repo="org/failing-shards",
+                description="Fails on shard 2",
+                download_url="https://example.invalid/s1.gguf",
+                extra_urls=["https://example.invalid/s2.gguf"],
+            )
+        )
+    )
+
+    def fail_handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("s1.gguf"):
+            return httpx.Response(200, content=b"GGUF" + b"1" * 32)
+        return httpx.Response(500)
+
+    dest = tmp_path / "models"
+    async with httpx.AsyncClient(transport=httpx.MockTransport(fail_handler)) as client:
+        mgr = DownloadManager(store, dest, "http://127.0.0.1:11434", http_client=client)
+        job = await mgr.start_download(
+            DownloadRequest(
+                model_id="failing-shards",
+                quant="Q4_K_M",
+                runtime_id="llamacpp",
+                destination_dir=str(dest),
+                simulate=False,
+            ),
+            offline_mode=False,
+            run_inline=True,
+        )
+
+    assert job.status == "failed"
+    assert list(dest.glob("*.part")) == []

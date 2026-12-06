@@ -457,18 +457,30 @@ print(resp.choices[0].message.content)`;
 
         {arenaResults.length > 0 && (
           <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-            {arenaResults.map((res, idx) => (
+            {arenaResults.map((res, idx) => {
+              const maxTps = Math.max(0, ...arenaResults.map((r) => r.tokens_per_sec ?? 0));
+              const isWinner = !res.error && (res.tokens_per_sec ?? 0) > 0 && res.tokens_per_sec === maxTps;
+              return (
               <div
                 key={`${res.runtime_id}-${res.model_id}-${idx}`}
-                className="rounded-lg border border-obsidian-700 bg-obsidian-950 p-3.5 space-y-2 text-xs font-mono"
+                className={`rounded-lg border p-3.5 space-y-2 text-xs font-mono ${
+                  isWinner ? "border-emerald-500/45 bg-obsidian-950" : "border-obsidian-700 bg-obsidian-950"
+                }`}
               >
                 <div className="flex items-center justify-between gap-2">
-                  <span className="text-white font-semibold">
+                  <span className="text-white font-semibold truncate">
                     {res.runtime_id} / {res.model_id}
                   </span>
-                  <span className={res.run_mode === "simulated" ? "text-amber-300" : "text-emerald-300"}>
-                    {res.run_mode.toUpperCase()}
-                  </span>
+                  <div className="flex items-center gap-1.5 shrink-0">
+                    {isWinner && arenaResults.length > 1 && (
+                      <span className="px-1.5 py-0.5 rounded bg-emerald-500/20 text-emerald-300 text-[10px]">
+                        FASTEST
+                      </span>
+                    )}
+                    <span className={res.run_mode === "simulated" ? "text-amber-300" : "text-emerald-300"}>
+                      {res.run_mode.toUpperCase()}
+                    </span>
+                  </div>
                 </div>
                 {res.error ? (
                   <div className="text-rose-300">{res.error}</div>
@@ -483,7 +495,8 @@ print(resp.choices[0].message.content)`;
                   </>
                 )}
               </div>
-            ))}
+              );
+            })}
           </div>
         )}
       </div>
